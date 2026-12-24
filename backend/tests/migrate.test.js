@@ -35,3 +35,20 @@ it('does nothing the second time', async () => {
     await migrate();
     assert.equal((await pool.query('SELECT count(*)::int AS n FROM links')).rows[0].n, 3);
 });
+
+it('lets two servers start at once, and leaves no lock behind', async () => {
+    const { migrate } = await import('../db/migrate.js');
+    await pool.query("DELETE FROM schema_migrations WHERE name LIKE '005%'");
+    await pool.query('DROP TABLE link_viewers');
+    await pool.query('ALTER TABLE links DROP COLUMN count_by CASCADE, DROP COLUMN viewer_count CASCADE');
+    await Promise.all([migrate(), migrate()]);
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM schema_migrations WHERE name LIKE '005%'")).rows[0].n, 1);
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory'")).rows[0].n, 0);
+});
+
+it('changes nothing if an upgrade fails', async () => {
+    const { migrate } = await import('../db/migrate.js');
+    await pool.query("DELETE FROM schema_migrations WHERE name LIKE '004%' OR name LIKE '005%'"); // 004 cannot run twice
+    await assert.rejects(migrate(), /failed at 004.*nothing was changed/);
+    assert.equal((await pool.query('SELECT count(*)::int AS n FROM links')).rows[0].n, 3);
+});
