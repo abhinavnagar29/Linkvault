@@ -50,7 +50,7 @@ export function createApp() {
     api.use('/links', linkRoutes);
     api.use('/profile', profileRoutes(limits));
     api.use('/ask', askRoutes(limits));
-    if (storage?.name === 'local') api.use('/files', fileRoutes);
+    if (storage) api.use('/files', fileRoutes);
     app.use('/api', api);
 
     app.use((req, res) => res.status(404).json({ error: 'Not found' }));

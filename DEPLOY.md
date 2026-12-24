@@ -97,6 +97,7 @@ Preview deployments can load pages but not log in or upload, because the backend
 - [ ] Delete a file link. The file leaves Cloudinary 10 to 20 minutes later, while the server is awake.
 - [ ] Sign in with Google, share a link with a second address of yours, and open it from that account
 - [ ] Share a link for 1 person, open it twice in one browser, then in a private window, which must be refused
+- [ ] The downloaded file keeps its original name
 - [ ] In Cloudinary, the file's delivery type is `authenticated`
 - [ ] If Gemini is on: make a PDF searchable and ask about it
 

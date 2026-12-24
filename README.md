@@ -113,7 +113,8 @@ The tests cover simultaneous opens, counting people, per-person limits, Google s
 - Links last at most one month.
 - Recipients are not emailed. The owner sends the link.
 - Cleanup runs while the server is awake. On a sleeping free server, expired files are unreachable at once but leave Cloudinary the next time it wakes.
-- Files are limited to 10 MB, Cloudinary's free limit for raw files.
+- Files are limited to 10 MB, Cloudinary's free limit for raw files. Programs and scripts such as `.exe` and `.bat` are refused.
+- Downloads pass through the API, which keeps file names and hides storage addresses but uses its bandwidth.
 - Scanned PDFs are not searchable because there is no OCR.
 - Files are not end-to-end encrypted. The server can read what it stores.
 - Render's free server sleeps after 15 minutes, so the first request afterwards can take about a minute.

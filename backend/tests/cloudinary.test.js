@@ -53,8 +53,13 @@ it('uploads privately, downloads through a signed link, and really deletes the f
     assert.equal(files.size, 1);
     assert.match([...files.keys()][0], /^raw\/authenticated\/linkvault\/.+\.pdf$/);
     const { body: { fileUrl } } = await anon.post(`/api/content/${body.uniqueId}/open`).send({});
-    assert.equal(await (await fetch(fileUrl)).text(), 'pdf bytes');
-    assert.equal((await fetch(fileUrl.replace('pdf&', 'txt&'))).status, 401, 'an edited link is refused');
+    const file = await anon.get(fileUrl).buffer(true).parse((r, cb) => { const d = []; r.on('data', (c) => d.push(c)).on('end', () => cb(null, Buffer.concat(d))); });
+    assert.equal(file.body.toString(), 'pdf bytes');
+    assert.equal(file.headers['content-disposition'], 'attachment; filename="my report (final).v2.pdf"');
+    assert.ok(!fileUrl.includes('cloudinary'));
+    const [head, payload, signature] = fileUrl.split('/').pop().split('.');
+    const other = Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(payload, 'base64url')), key: 'linkvault/other.pdf' })).toString('base64url');
+    assert.equal((await anon.get(`/api/files/${head}.${other}.${signature}`)).status, 403, 'an edited link is refused');
 
     await anon.delete(`/api/links/${body.uniqueId}`).set('x-manage-token', body.manageToken);
     await age();
@@ -65,6 +70,11 @@ it('uploads privately, downloads through a signed link, and really deletes the f
     assert.equal(files.size, 1, 'a failed delete is kept for the next cleanup');
     assert.equal((await sweep()).filesRemoved, 1);
     assert.equal(files.size, 0);
+});
+
+it('explains which files cannot be shared', async () => {
+    const res = await share(browser(app), {}, { name: 'setup.EXE', data: Buffer.from('x') });
+    assert.deepEqual([res.status, res.body.error, files.size], [400, '.exe files cannot be shared, for safety reasons', 0]);
 });
 
 it('deletes files after they expire', async () => {

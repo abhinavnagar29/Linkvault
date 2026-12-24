@@ -2,7 +2,7 @@ import express from 'express';
 import bcrypt from 'bcrypt';
 import { HttpError, wrap } from '../middleware/errors.js';
 import { checkAccess, claimView, findLink, isOwner } from '../services/access.js';
-import storage from '../services/storage.js';
+import storage, { downloadUrl } from '../services/storage.js';
 import { countsAccounts, findVisitor, rememberVisitor } from '../services/visitors.js';
 
 // How much is left of a limit, or null when there is none.
@@ -62,7 +62,7 @@ export default function contentRoutes(limits) {
         if (link.type === 'text') return res.json({ ...body, content: link.content });
         res.json({
             ...body, fileName: link.file_name, fileSize: Number(link.file_size), fileType: link.file_type, downloadCount: link.download_count,
-            fileUrl: link.storage_key ? storage?.url(link.storage_key, link.file_name) : link.file_url,
+            fileUrl: link.storage_key ? downloadUrl(link.storage_key, link.file_name) : link.file_url,
         });
     }));
 
