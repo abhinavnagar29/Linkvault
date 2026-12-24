@@ -1,101 +1,53 @@
 import express from 'express';
 import bcrypt from 'bcrypt';
-import { authenticateToken } from '../middleware/auth.js';
-import pool from '../config/database.js';
+import pool, { withTransaction } from '../db/pool.js';
+import { requireUser } from '../middleware/auth.js';
+import { HttpError, wrap } from '../middleware/errors.js';
+import { parseEmail, parsePassword } from '../middleware/validate.js';
+import { confirmIdentity, requestEmailConfirmation } from '../services/accounts.js';
+import { canSendMail } from '../services/mailer.js';
 
-const router = express.Router();
+export default function profileRoutes(limits) {
+    const router = express.Router();
+    router.use(requireUser);
 
-// GET /api/profile - Get user profile
-router.get('/', authenticateToken, async (req, res) => {
-    try {
-        const result = await pool.query(
-            'SELECT id, email, created_at FROM users WHERE id = $1',
-            [req.userId]
-        );
+    router.get('/', wrap(async (req, res) => {
+        const { rows: [u] } = await pool.query('SELECT * FROM users WHERE id = $1', [req.userId]);
+        const { rows: sessions } = await pool.query(
+            'SELECT id, user_agent, last_seen_at FROM sessions WHERE user_id = $1 AND expires_at > now() ORDER BY last_seen_at DESC', [req.userId]);
+        res.json({
+            email: u.email, createdAt: u.created_at, emailVerified: Boolean(u.email_verified_at),
+            hasPassword: Boolean(u.password_hash), hasGoogle: Boolean(u.google_sub),
+            sessions: sessions.map((s) => ({ id: s.id, userAgent: s.user_agent, lastSeenAt: s.last_seen_at, current: s.id === req.session.id })),
+        });
+    }));
 
-        if (result.rows.length === 0) {
-            return res.status(404).json({ error: 'User not found' });
-        }
+    // The new address takes effect only once it is confirmed, so a typo cannot lock the owner out.
+    router.put('/email', limits.verify, wrap(async (req, res) => {
+        if (!canSendMail) throw new HttpError(503, 'This server cannot send emails, so the address cannot be changed');
+        const email = parseEmail(req.body.email);
+        await confirmIdentity(req);
+        const { rowCount } = await pool.query('SELECT 1 FROM users WHERE email = $1', [email]);
+        if (rowCount) throw new HttpError(409, 'This email is already in use');
+        await requestEmailConfirmation(req.userId, email);
+        res.json({ message: `Open the link we sent to ${email} to finish the change.` });
+    }));
 
-        res.json(result.rows[0]);
-    } catch (error) {
-        console.error('Get profile error:', error);
-        res.status(500).json({ error: 'Failed to get profile' });
-    }
-});
+    router.put('/password', wrap(async (req, res) => {
+        const next = parsePassword(req.body.newPassword, { label: 'New password' });
+        await confirmIdentity(req);
+        const hash = await bcrypt.hash(next, 10);
+        await withTransaction(async (client) => {
+            await client.query('UPDATE users SET password_hash = $1, reset_token_hash = NULL WHERE id = $2', [hash, req.userId]);
+            await client.query('DELETE FROM sessions WHERE user_id = $1 AND id <> $2', [req.userId, req.session.id]);
+        });
+        res.json({ message: 'Password changed' });
+    }));
 
-// PUT /api/profile/email - Update email
-router.put('/email', authenticateToken, async (req, res) => {
-    try {
-        const { email } = req.body;
+    router.delete('/sessions', wrap(async (req, res) => {
+        const { rowCount } = await pool.query('DELETE FROM sessions WHERE user_id = $1 AND id <> $2', [req.userId, req.session.id]);
+        res.json({ ended: rowCount });
+    }));
 
-        if (!email) {
-            return res.status(400).json({ error: 'Email is required' });
-        }
-
-        // Check if email already exists
-        const existing = await pool.query(
-            'SELECT id FROM users WHERE email = $1 AND id != $2',
-            [email.toLowerCase(), req.userId]
-        );
-
-        if (existing.rows.length > 0) {
-            return res.status(400).json({ error: 'Email already in use' });
-        }
-
-        await pool.query(
-            'UPDATE users SET email = $1 WHERE id = $2',
-            [email.toLowerCase(), req.userId]
-        );
-
-        res.json({ message: 'Email updated successfully' });
-    } catch (error) {
-        console.error('Update email error:', error);
-        res.status(500).json({ error: 'Failed to update email' });
-    }
-});
-
-// PUT /api/profile/password - Change password
-router.put('/password', authenticateToken, async (req, res) => {
-    try {
-        const { currentPassword, newPassword } = req.body;
-
-        if (!currentPassword || !newPassword) {
-            return res.status(400).json({ error: 'Current and new passwords are required' });
-        }
-
-        if (newPassword.length < 6) {
-            return res.status(400).json({ error: 'Password must be at least 6 characters' });
-        }
-
-        // Get current password hash
-        const result = await pool.query(
-            'SELECT password_hash FROM users WHERE id = $1',
-            [req.userId]
-        );
-
-        if (result.rows.length === 0) {
-            return res.status(404).json({ error: 'User not found' });
-        }
-
-        // Verify current password
-        const isValid = await bcrypt.compare(currentPassword, result.rows[0].password_hash);
-        if (!isValid) {
-            return res.status(401).json({ error: 'Current password is incorrect' });
-        }
-
-        // Hash and update new password
-        const newHash = await bcrypt.hash(newPassword, 10);
-        await pool.query(
-            'UPDATE users SET password_hash = $1 WHERE id = $2',
-            [newHash, req.userId]
-        );
-
-        res.json({ message: 'Password changed successfully' });
-    } catch (error) {
-        console.error('Change password error:', error);
-        res.status(500).json({ error: 'Failed to change password' });
-    }
-});
-
-export default router;
+    return router;
+}

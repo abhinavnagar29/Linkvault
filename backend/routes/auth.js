@@ -1,262 +1,138 @@
 import express from 'express';
 import bcrypt from 'bcrypt';
-import pool from '../config/database.js';
-import { generateToken } from '../config/jwt.js';
-import { authenticateToken } from '../middleware/auth.js';
+import config from '../config/env.js';
+import pool, { withTransaction } from '../db/pool.js';
+import { requireUser } from '../middleware/auth.js';
+import { HttpError, wrap } from '../middleware/errors.js';
+import { parseEmail, parsePassword } from '../middleware/validate.js';
+import { requestEmailConfirmation } from '../services/accounts.js';
+import { beginGoogle, finishGoogle, GoogleError, googleEnabled, userForGoogle } from '../services/google.js';
+import { canSendMail, sendEmailChanged, sendResetEmail } from '../services/mailer.js';
+import { cookieName, cookieOptions, endSession, startSession } from '../services/sessions.js';
+import { randomToken, sha256, sign, verify } from '../services/tokens.js';
 
-const router = express.Router();
+// Compared against when there is no password to check, so every failure takes the same time.
+const DUMMY_HASH = bcrypt.hashSync(randomToken(), 10);
+const OAUTH_COOKIE = cookieName('oauth');
 
-// POST /api/auth/register - Create new user account
-router.post('/register', async (req, res) => {
+// Only paths on this site. "//evil.com" and "/\evil.com" are other sites to a browser.
+export function safePath(value) {
+    if (typeof value !== 'string' || !value.startsWith('/')) return '/';
+    const site = config.frontendOrigins[0];
     try {
-        const { email, password } = req.body;
-
-        // Validation
-        if (!email || !password) {
-            return res.status(400).json({ error: 'Email and password are required' });
-        }
-
-        if (password.length < 6) {
-            return res.status(400).json({ error: 'Password must be at least 6 characters' });
-        }
-
-        // Email format validation
-        const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-        if (!emailRegex.test(email)) {
-            return res.status(400).json({ error: 'Invalid email format' });
-        }
-
-        // Check if user already exists
-        const existingUser = await pool.query(
-            'SELECT id FROM users WHERE email = $1',
-            [email.toLowerCase()]
-        );
-
-        if (existingUser.rows.length > 0) {
-            return res.status(409).json({ error: 'Email already registered' });
-        }
-
-        // Hash password
-        const passwordHash = await bcrypt.hash(password, 10);
-
-        // Create user
-        const result = await pool.query(
-            'INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id, email, created_at',
-            [email.toLowerCase(), passwordHash]
-        );
-
-        const user = result.rows[0];
-
-        // Generate JWT token
-        const token = generateToken(user.id);
-
-        const isProduction = process.env.NODE_ENV === 'production' || process.env.RENDER;
-        const cookieOptions = {
-            httpOnly: true,
-            secure: true, // Always secure for cross-site
-            sameSite: 'none', // Always none for cross-site
-            maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
-        };
-
-        // Set cookie
-        res.cookie('token', token, cookieOptions);
-
-        res.status(201).json({
-            message: 'User registered successfully',
-            token, // Return token for client-side storage (fallback for 3rd party cookies)
-            user: {
-                id: user.id,
-                email: user.email,
-                createdAt: user.created_at,
-            },
-        });
-    } catch (error) {
-        console.error('Registration error:', error);
-        res.status(500).json({
-            error: 'Failed to register user',
-            message: process.env.NODE_ENV === 'development' ? error.message : undefined,
-        });
+        const url = new URL(value, site);
+        return url.origin === new URL(site).origin ? url.pathname : '/';
+    } catch {
+        return '/';
     }
-});
+}
 
-// POST /api/auth/login - Login and receive JWT token
-router.post('/login', async (req, res) => {
-    try {
-        const { email, password } = req.body;
+export default function authRoutes(limits) {
+    const router = express.Router();
 
-        // Validation
-        if (!email || !password) {
-            return res.status(400).json({ error: 'Email and password are required' });
+    router.post('/register', limits.register, wrap(async (req, res) => {
+        const email = parseEmail(req.body.email);
+        const hash = await bcrypt.hash(parsePassword(req.body.password), 10);
+        const { rows: [user] } = await pool.query(
+            'INSERT INTO users (email, password_hash) VALUES ($1, $2) ON CONFLICT (email) DO NOTHING RETURNING id', [email, hash]);
+        if (!user) throw new HttpError(409, 'This email is already registered');
+        await startSession(req, res, user.id);
+        if (canSendMail) await requestEmailConfirmation(user.id, email);
+        res.status(201).json({ user: { id: user.id, email, emailVerified: false } });
+    }));
+
+    router.post('/login', limits.login, wrap(async (req, res) => {
+        const email = parseEmail(req.body.email);
+        const { rows: [user] } = await pool.query('SELECT * FROM users WHERE email = $1', [email]);
+        const ok = await bcrypt.compare(String(req.body.password ?? ''), user?.password_hash ?? DUMMY_HASH);
+        if (!user?.password_hash || !ok) throw new HttpError(401, 'Incorrect email or password');
+        await startSession(req, res, user.id);
+        res.json({ user: { id: user.id, email, emailVerified: Boolean(user.email_verified_at) } });
+    }));
+
+    router.post('/logout', wrap(async (req, res) => {
+        await endSession(req, res);
+        res.json({ message: 'Logged out' });
+    }));
+
+    // Answers 200 with null for visitors, so a normal page load does not log an error.
+    router.get('/me', (req, res) => res.json({ user: req.user }));
+
+    router.get('/google', limits.google, (req, res, next) => {
+        if (!googleEnabled) return next(new HttpError(404, 'Google sign-in is not set up on this server'));
+        const { url, checks } = beginGoogle();
+        const pending = sign('oauth', { ...checks, returnTo: safePath(req.query.returnTo) }, 600);
+        res.cookie(OAUTH_COOKIE, pending, { ...cookieOptions, maxAge: 600_000 });
+        res.redirect(url);
+    });
+
+    // The browser arrives here from Google, so failures go to a page rather than returning JSON.
+    router.get('/google/callback', wrap(async (req, res) => {
+        const site = config.frontendOrigins[0];
+        const pending = verify('oauth', req.cookies[OAUTH_COOKIE]);
+        res.clearCookie(OAUTH_COOKIE, cookieOptions); // one attempt, one use
+        try {
+            if (!googleEnabled || !pending || typeof req.query.state !== 'string' || req.query.state !== pending.state) throw new GoogleError('google_expired');
+            if (typeof req.query.code !== 'string') throw new GoogleError('google_cancelled');
+            const user = await userForGoogle(await finishGoogle(req.query.code, pending));
+            await startSession(req, res, user.id);
+            res.redirect(`${site}${user.passwordRemoved ? '/profile?notice=password_removed' : pending.returnTo}`);
+        } catch (error) {
+            if (!(error instanceof GoogleError)) console.error('Google sign-in failed:', error.message);
+            res.redirect(`${site}/login?error=${error instanceof GoogleError ? error.code : 'google_failed'}`);
         }
+    }));
 
-        // Find user
-        const result = await pool.query(
-            'SELECT id, email, password_hash, created_at FROM users WHERE email = $1',
-            [email.toLowerCase()]
-        );
+    router.post('/send-verification', requireUser, limits.verify, wrap(async (req, res) => {
+        if (!canSendMail) throw new HttpError(503, 'This server cannot send emails');
+        if (req.user.emailVerified) throw new HttpError(400, 'Your email is already confirmed');
+        await requestEmailConfirmation(req.userId, req.user.email);
+        res.json({ message: `We sent a link to ${req.user.email}.` });
+    }));
 
-        if (result.rows.length === 0) {
-            return res.status(401).json({ error: 'No account found with this email address' });
-        }
-
-        const user = result.rows[0];
-
-        // Verify password
-        const isValidPassword = await bcrypt.compare(password, user.password_hash);
-        if (!isValidPassword) {
-            return res.status(401).json({ error: 'Incorrect password' });
-        }
-
-        // Generate JWT token
-        const token = generateToken(user.id);
-
-        const isProduction = process.env.NODE_ENV === 'production' || process.env.RENDER;
-        const cookieOptions = {
-            httpOnly: true,
-            secure: true, // Always secure for cross-site
-            sameSite: 'none', // Always none for cross-site
-            maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
-        };
-
-        // Set cookie
-        res.cookie('token', token, cookieOptions);
-
-        res.json({
-            message: 'Logged in successfully',
-            token, // Return token for client-side storage (fallback for 3rd party cookies)
-            user: {
-                id: user.id,
-                email: user.email,
-                createdAt: user.created_at,
-            },
+    // Must be logged in to the account that asked. Otherwise someone could register with your address
+    // and have you confirm their account by clicking the email.
+    router.post('/verify-email', requireUser, wrap(async (req, res) => {
+        const changedFrom = await withTransaction(async (client) => {
+            const { rows: [token] } = await client.query(
+                'DELETE FROM email_tokens WHERE token_hash = $1 AND user_id = $2 AND expires_at > now() RETURNING email', [sha256(req.body.token ?? ''), req.userId]);
+            if (!token) throw new HttpError(400, 'This link has expired, was already used, or belongs to another account');
+            const { rowCount } = await client.query('SELECT 1 FROM users WHERE email = $1 AND id <> $2', [token.email, req.userId]);
+            if (rowCount) throw new HttpError(409, 'This email is already in use');
+            await client.query('UPDATE users SET email = $1, email_verified_at = now(), reset_token_hash = NULL WHERE id = $2', [token.email, req.userId]);
+            return token.email === req.user.email ? null : req.user.email;
         });
-    } catch (error) {
-        console.error('Login error:', error);
-        res.status(500).json({
-            error: 'Failed to login',
-            message: process.env.NODE_ENV === 'development' ? error.message : undefined,
+        if (changedFrom) sendEmailChanged(changedFrom);
+        res.json({ message: 'Email confirmed' });
+    }));
+
+    router.post('/forgot-password', limits.reset, wrap(async (req, res) => {
+        if (!canSendMail) throw new HttpError(503, 'Password reset by email is not set up on this server');
+        const email = parseEmail(req.body.email);
+        const token = randomToken();
+        const { rowCount } = await pool.query(
+            "UPDATE users SET reset_token_hash = $1, reset_token_expires = now() + interval '15 minutes' WHERE email = $2", [sha256(token), email]);
+        if (rowCount) sendResetEmail(email, token);
+        res.json({ message: 'If that email has an account, a reset link is on its way.' });
+    }));
+
+    // The token came by email, so using it proves ownership of the address. If nobody had proved it
+    // before, a Google account linked earlier may belong to someone else and is disconnected.
+    router.post('/reset-password', limits.reset, wrap(async (req, res) => {
+        const hash = await bcrypt.hash(parsePassword(req.body.newPassword), 10);
+        await withTransaction(async (client) => {
+            const { rows: [user] } = await client.query(`
+                UPDATE users SET password_hash = $1, reset_token_hash = NULL, reset_token_expires = NULL,
+                    google_sub = CASE WHEN email_verified_at IS NULL THEN NULL ELSE google_sub END,
+                    email_verified_at = COALESCE(email_verified_at, now())
+                WHERE reset_token_hash = $2 AND reset_token_expires > now() RETURNING id`, [hash, sha256(req.body.token ?? '')]);
+            if (!user) throw new HttpError(400, 'This reset link is invalid or has expired');
+            await client.query('DELETE FROM sessions WHERE user_id = $1', [user.id]);
+            await client.query('DELETE FROM email_tokens WHERE user_id = $1', [user.id]);
         });
-    }
-});
+        await endSession(req, res);
+        res.json({ message: 'Password updated. Please log in.' });
+    }));
 
-// POST /api/auth/logout - Clear auth cookie
-router.post('/logout', (req, res) => {
-    res.clearCookie('token');
-    res.json({ message: 'Logged out successfully' });
-});
-
-// GET /api/auth/me - Get current user info
-router.get('/me', authenticateToken, async (req, res) => {
-    try {
-        const result = await pool.query(
-            'SELECT id, email, created_at FROM users WHERE id = $1',
-            [req.userId]
-        );
-
-        if (result.rows.length === 0) {
-            return res.status(404).json({ error: 'User not found' });
-        }
-
-        res.json({ user: result.rows[0] });
-    } catch (error) {
-        console.error('Get user error:', error);
-        res.status(500).json({ error: 'Failed to get user info' });
-    }
-});
-
-// POST /api/auth/forgot-password - Request password reset
-router.post('/forgot-password', async (req, res) => {
-    try {
-        const { email } = req.body;
-
-        if (!email) {
-            return res.status(400).json({ error: 'Email is required' });
-        }
-
-        // Find user
-        const result = await pool.query(
-            'SELECT id FROM users WHERE email = $1',
-            [email.toLowerCase()]
-        );
-
-        // Don't reveal if email exists (security best practice)
-        if (result.rows.length === 0) {
-            return res.json({ message: 'If email exists, reset link has been sent' });
-        }
-
-        const user = result.rows[0];
-
-        // Generate reset token (32 characters)
-        const resetToken = Array.from({ length: 32 }, () =>
-            'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'[Math.floor(Math.random() * 62)]
-        ).join('');
-
-        const expires = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes
-
-        // Save token to database
-        await pool.query(
-            'UPDATE users SET reset_token = $1, reset_token_expires = $2 WHERE id = $3',
-            [resetToken, expires, user.id]
-        );
-
-        // In production: send email with reset link
-        // For testing: return token in response
-
-        // Determine frontend URL dynamically
-        const frontendUrl = process.env.FRONTEND_URL || req.headers.origin || 'http://localhost:5173';
-
-        res.json({
-            message: 'If email exists, reset link has been sent',
-            resetToken, // Remove in production
-            resetLink: `${frontendUrl}/reset-password/${resetToken}` // For testing
-        });
-
-    } catch (error) {
-        console.error('Forgot password error:', error);
-        res.status(500).json({ error: 'Failed to process request' });
-    }
-});
-
-// POST /api/auth/reset-password - Reset password with token
-router.post('/reset-password', async (req, res) => {
-    try {
-        const { token, newPassword } = req.body;
-
-        if (!token || !newPassword) {
-            return res.status(400).json({ error: 'Token and new password are required' });
-        }
-
-        if (newPassword.length < 6) {
-            return res.status(400).json({ error: 'Password must be at least 6 characters' });
-        }
-
-        // Find user with valid token
-        const result = await pool.query(
-            'SELECT id FROM users WHERE reset_token = $1 AND reset_token_expires > NOW()',
-            [token]
-        );
-
-        if (result.rows.length === 0) {
-            return res.status(400).json({ error: 'Invalid or expired reset token' });
-        }
-
-        const user = result.rows[0];
-
-        // Hash new password
-        const passwordHash = await bcrypt.hash(newPassword, 10);
-
-        // Update password and clear reset token
-        await pool.query(
-            'UPDATE users SET password_hash = $1, reset_token = NULL, reset_token_expires = NULL WHERE id = $2',
-            [passwordHash, user.id]
-        );
-
-        res.json({ message: 'Password reset successful' });
-
-    } catch (error) {
-        console.error('Reset password error:', error);
-        res.status(500).json({ error: 'Failed to reset password' });
-    }
-});
-
-export default router;
+    return router;
+}

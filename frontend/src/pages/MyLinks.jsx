@@ -1,314 +1,132 @@
-import { useState, useEffect, useMemo } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { useAuth } from '../contexts/AuthContext';
-import { getMyLinks, deleteContent } from '../utils/api';
-import { Link as LinkIcon, FileText, File, Copy, Trash2, Home, Clock, Eye, Search, Filter } from 'lucide-react';
-import { copyToClipboard } from '../utils/clipboard';
+import { useCallback, useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import toast from 'react-hot-toast';
+import { Clock, Copy, Eye, File, FileText, Flame, Lock, QrCode, Trash2, Users } from 'lucide-react';
+import Loading from '../components/Loading';
+import { deleteLink, errorMessage, getMyLinks, setSearchable } from '../utils/api';
+import { copyToClipboard, formatExpiryTime, formatFileSize, shareUrl } from '../utils/helpers';
+import { viewSummary } from '../utils/views';
+
+const SORTS = {
+    newest: ['Newest', (a, b) => new Date(b.createdAt) - new Date(a.createdAt)],
+    oldest: ['Oldest', (a, b) => new Date(a.createdAt) - new Date(b.createdAt)],
+    expiring: ['Expiring soon', (a, b) => new Date(a.expiresAt) - new Date(b.expiresAt)],
+    views: ['Most viewed', (a, b) => b.viewCount - a.viewCount],
+};
+const STATUS = { pending: 'Preparing…', processing: 'Preparing…', ready: 'Searchable' };
+const title = (l) => l.name || l.fileName || 'Text';
+const isWorking = (l) => l.indexStatus === 'pending' || l.indexStatus === 'processing';
 
 export default function MyLinks() {
-    const [links, setLinks] = useState([]);
-    const [loading, setLoading] = useState(true);
-    const [searchQuery, setSearchQuery] = useState('');
-    const [typeFilter, setTypeFilter] = useState('all');
-    const [statusFilter, setStatusFilter] = useState('all');
-    const [sortBy, setSortBy] = useState('newest');
-    const { user } = useAuth();
-    const navigate = useNavigate();
+    const [links, setLinks] = useState(null);
+    const [error, setError] = useState('');
+    const [query, setQuery] = useState('');
+    const [type, setType] = useState('all');
+    const [sort, setSort] = useState('newest');
 
+    const load = useCallback(() => getMyLinks()
+        .then((d) => { setLinks(d.links); setError(''); })
+        .catch((err) => setError(errorMessage(err))), []);
+    useEffect(() => { load(); }, [load]);
+
+    const working = links?.some(isWorking) ?? false;
     useEffect(() => {
-        fetchLinks();
-    }, []);
+        if (!working) return undefined;
+        const timer = setInterval(load, 3000);
+        return () => clearInterval(timer);
+    }, [working, load]);
 
-    const fetchLinks = async () => {
+    if (error && !links) return <p role="alert" className="p-10 text-center text-red-300">{error}</p>;
+    if (!links) return <Loading />;
+
+    const text = query.trim().toLowerCase();
+    const shown = links
+        .filter((l) => type === 'all' || l.type === type)
+        .filter((l) => !text || [l.name, l.fileName, l.preview].some((v) => v?.toLowerCase().includes(text)))
+        .sort(SORTS[sort][1]);
+
+    const copy = (l) => copyToClipboard(shareUrl(l.uniqueId)).then(() => toast.success('Link copied'), () => toast.error('Could not copy'));
+    const remove = async (l) => {
+        if (!window.confirm(`Delete "${title(l)}"? Anyone with the link loses access and this cannot be undone.`)) return;
         try {
-            const data = await getMyLinks();
-            setLinks(data.links);
-        } catch (error) {
-            toast.error('Failed to load links');
-        } finally {
-            setLoading(false);
+            await deleteLink(l.uniqueId);
+            setLinks((all) => all.filter((x) => x.uniqueId !== l.uniqueId));
+            toast.success('Link deleted');
+        } catch (err) {
+            toast.error(errorMessage(err));
         }
     };
-
-    const handleCopyLink = (uniqueId) => {
-        const url = `${window.location.origin}/view/${uniqueId}`;
-        copyToClipboard(url);
-        toast.success('Link copied to clipboard!');
-    };
-
-    const handleDelete = async (uniqueId) => {
-        if (!confirm('Are you sure you want to delete this link?')) return;
-
+    const toggleSearch = async (l) => {
         try {
-            await deleteContent(uniqueId);
-            toast.success('Link deleted successfully');
-            setLinks(links.filter(link => link.uniqueId !== uniqueId));
-        } catch (error) {
-            toast.error(error.response?.data?.error || 'Failed to delete link');
+            const change = await setSearchable(l.uniqueId, !l.searchable);
+            setLinks((all) => all.map((x) => (x.uniqueId === l.uniqueId ? { ...x, ...change, indexError: null } : x)));
+        } catch (err) {
+            toast.error(errorMessage(err));
         }
     };
 
-    const formatDate = (dateString) => {
-        return new Date(dateString).toLocaleString();
-    };
-
-    const formatFileSize = (bytes) => {
-        if (!bytes) return 'N/A';
-        const sizes = ['Bytes', 'KB', 'MB', 'GB'];
-        const i = Math.floor(Math.log(bytes) / Math.log(1024));
-        return `${(bytes / Math.pow(1024, i)).toFixed(2)} ${sizes[i]}`;
-    };
-
-    // Filter and sort links
-    const filteredLinks = useMemo(() => {
-        let filtered = [...links];
-
-        // Search filter
-        if (searchQuery) {
-            filtered = filtered.filter(link =>
-                (link.link_name?.toLowerCase().includes(searchQuery.toLowerCase())) ||
-                (link.type === 'text' && link.content?.toLowerCase().includes(searchQuery.toLowerCase())) ||
-                (link.fileName?.toLowerCase().includes(searchQuery.toLowerCase()))
-            );
-        }
-
-        // Type filter
-        if (typeFilter !== 'all') {
-            filtered = filtered.filter(link => link.type === typeFilter);
-        }
-
-        // Status filter
-        if (statusFilter !== 'all') {
-            const now = new Date();
-            if (statusFilter === 'active') {
-                filtered = filtered.filter(link => !link.expires_at || new Date(link.expires_at) > now);
-            } else if (statusFilter === 'expired') {
-                filtered = filtered.filter(link => link.expires_at && new Date(link.expires_at) <= now);
-            }
-        }
-
-        // Sort
-        filtered.sort((a, b) => {
-            switch (sortBy) {
-                case 'newest':
-                    return new Date(b.created_at) - new Date(a.created_at);
-                case 'oldest':
-                    return new Date(a.created_at) - new Date(b.created_at);
-                case 'most_viewed':
-                    return (b.view_count || 0) - (a.view_count || 0);
-                default:
-                    return 0;
-            }
-        });
-
-        return filtered;
-    }, [links, searchQuery, typeFilter, statusFilter, sortBy]);
-
-    if (loading) {
-        return (
-            <div className="min-h-screen flex items-center justify-center">
-                <div className="text-center">
-                    <div className="w-16 h-16 border-4 border-primary-600 border-t-transparent rounded-full animate-spin mx-auto mb-4" />
-                    <p className="text-gray-400">Loading your links...</p>
-                </div>
-            </div>
-        );
-    }
-
+    const field = 'px-4 py-3 input-field rounded-xl text-sm font-medium';
     return (
-        <div className="min-h-screen p-4 md:p-8 relative z-10">
-            <div className="max-w-6xl mx-auto">
-                {/* Header */}
-                <div className="glass rounded-2xl p-6 mb-6">
-                    <div className="flex items-center justify-between">
-                        <div>
-                            <h1 className="text-3xl font-bold text-white mb-2">My Links</h1>
-                            <p className="text-gray-400">
-                                Logged in as <span className="text-primary-400">{user?.email}</span>
-                            </p>
-                        </div>
-                        <div className="flex gap-3">
-                            <Link
-                                to="/"
-                                className="flex items-center gap-2 px-4 py-2 glass-hover text-gray-300 rounded-lg transition-all"
-                            >
-                                <Home className="w-4 h-4" />
-                                Home
-                            </Link>
-                            <Link
-                                to="/profile"
-                                className="flex items-center gap-2 px-4 py-2 glass-hover text-gray-300 rounded-lg transition-all"
-                            >
-                                <LinkIcon className="w-4 h-4" />
-                                Profile
-                            </Link>
-                        </div>
-                    </div>
-                </div>
-
-                {/* Search and Filter */}
-                <div className="glass rounded-2xl p-6 mb-6">
-                    <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-                        {/* Search */}
-                        <div className="md:col-span-2 relative">
-                            <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-gray-500" />
-                            <input
-                                type="text"
-                                value={searchQuery}
-                                onChange={(e) => setSearchQuery(e.target.value)}
-                                placeholder="Search links..."
-                                className="w-full pl-12 pr-4 py-3 glass rounded-xl text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-primary-500 transition-all border border-white/5"
-                            />
-                        </div>
-
-                        {/* Type Filter */}
-                        <div className="relative">
-                            <Filter className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-gray-500 pointer-events-none" />
-                            <select
-                                value={typeFilter}
-                                onChange={(e) => setTypeFilter(e.target.value)}
-                                className="w-full pl-12 pr-4 py-3 glass rounded-xl text-white focus:outline-none focus:ring-2 focus:ring-primary-500 transition-all border border-white/5 appearance-none"
-                            >
-                                <option value="all">All Types</option>
-                                <option value="text">Text</option>
-                                <option value="file">File</option>
-                            </select>
-                        </div>
-
-                        {/* Status Filter */}
-                        <div className="relative">
-                            <Clock className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-gray-500 pointer-events-none" />
-                            <select
-                                value={statusFilter}
-                                onChange={(e) => setStatusFilter(e.target.value)}
-                                className="w-full pl-12 pr-4 py-3 glass rounded-xl text-white focus:outline-none focus:ring-2 focus:ring-primary-500 transition-all border border-white/5 appearance-none"
-                            >
-                                <option value="all">All Status</option>
-                                <option value="active">Active</option>
-                                <option value="expired">Expired</option>
-                            </select>
-                        </div>
-                    </div>
-
-                    {/* Sort */}
-                    <div className="mt-4 flex items-center gap-3">
-                        <span className="text-gray-400 text-sm">Sort by:</span>
-                        <div className="flex gap-2">
-                            <button
-                                onClick={() => setSortBy('newest')}
-                                className={`px-4 py-2 rounded-lg text-sm font-medium transition-all ${sortBy === 'newest'
-                                    ? 'bg-primary-600 text-white'
-                                    : 'glass text-gray-300 hover:bg-white/10'
-                                    }`}
-                            >
-                                Newest
-                            </button>
-                            <button
-                                onClick={() => setSortBy('oldest')}
-                                className={`px-4 py-2 rounded-lg text-sm font-medium transition-all ${sortBy === 'oldest'
-                                    ? 'bg-primary-600 text-white'
-                                    : 'glass text-gray-300 hover:bg-white/10'
-                                    }`}
-                            >
-                                Oldest
-                            </button>
-                            <button
-                                onClick={() => setSortBy('most_viewed')}
-                                className={`px-4 py-2 rounded-lg text-sm font-medium transition-all ${sortBy === 'most_viewed'
-                                    ? 'bg-primary-600 text-white'
-                                    : 'glass text-gray-300 hover:bg-white/10'
-                                    }`}
-                            >
-                                Most Viewed
-                            </button>
-                        </div>
-                        <span className="text-gray-400 text-sm ml-auto">
-                            {filteredLinks.length} of {links.length} links
-                        </span>
-                    </div>
-                </div>
-
-                {/* Links List */}
-                {filteredLinks.length === 0 ? (
-                    <div className="glass rounded-2xl p-12 text-center">
-                        <LinkIcon className="w-16 h-16 mx-auto mb-4 text-gray-600" />
-                        <h2 className="text-xl font-semibold text-white mb-2">
-                            {links.length === 0 ? 'No links yet' : 'No links match your filters'}
-                        </h2>
-                        <p className="text-gray-400 mb-6">
-                            Upload your first text or file to get started
-                        </p>
-                        <Link
-                            to="/"
-                            className="inline-flex items-center gap-2 px-6 py-3 bg-gradient-to-r from-primary-600 to-accent-600 hover:from-primary-500 hover:to-accent-500 text-white font-semibold rounded-lg shadow-lg transition-all"
-                        >
-                            Create Link
-                        </Link>
-                    </div>
-                ) : (
-                    <div className="space-y-4">
-                        {filteredLinks.map((link) => (
-                            <div key={link.uniqueId} className="glass rounded-xl p-6 hover:bg-white/5 transition-all">
-                                <div className="flex items-start justify-between gap-4">
-                                    <div className="flex-1 min-w-0">
-                                        <div className="flex items-center gap-3 mb-2">
-                                            {link.type === 'text' ? (
-                                                <FileText className="w-5 h-5 text-primary-400 flex-shrink-0" />
-                                            ) : (
-                                                <File className="w-5 h-5 text-accent-400 flex-shrink-0" />
-                                            )}
-                                            <Link
-                                                to={`/view/${link.uniqueId}`}
-                                                className="group-hover/link:text-primary-400 transition-colors block min-w-0"
-                                            >
-                                                <h3 className="text-lg font-semibold text-white truncate hover:text-primary-400 transition-colors">
-                                                    {link.link_name || (link.type === 'text' ? 'Text Content' : link.fileName)}
-                                                </h3>
-                                            </Link>
-                                        </div>
-
-                                        <div className="flex flex-wrap gap-4 text-sm text-gray-400 mb-3">
-                                            <div className="flex items-center gap-1">
-                                                <Clock className="w-4 h-4" />
-                                                Expires: {formatDate(link.expiresAt)}
-                                            </div>
-                                            <div className="flex items-center gap-1">
-                                                <Eye className="w-4 h-4" />
-                                                {link.viewCount} views
-                                            </div>
-                                            {link.type === 'file' && (
-                                                <div>{formatFileSize(link.fileSize)}</div>
-                                            )}
-                                        </div>
-
-                                        <div className="text-xs text-gray-500">
-                                            Created: {formatDate(link.createdAt)}
-                                        </div>
-                                    </div>
-
-                                    <div className="flex gap-2">
-                                        <button
-                                            onClick={() => handleCopyLink(link.uniqueId)}
-                                            className="p-2 glass-hover text-gray-300 rounded-lg transition-all"
-                                            title="Copy link"
-                                        >
-                                            <Copy className="w-5 h-5" />
-                                        </button>
-                                        <button
-                                            onClick={() => handleDelete(link.uniqueId)}
-                                            className="p-2 glass-hover text-red-400 rounded-lg transition-all hover:bg-red-500/10"
-                                            title="Delete"
-                                        >
-                                            <Trash2 className="w-5 h-5" />
-                                        </button>
-                                    </div>
-                                </div>
-                            </div>
-                        ))}
-                    </div>
-                )}
+        <div className="max-w-5xl mx-auto p-4 py-10">
+            <div className="flex items-baseline justify-between gap-4 mb-6">
+                <h1 className="text-3xl font-bold text-white">My links</h1>
+                {links.length > 0 && <span className="text-sm text-gray-400">{shown.length} of {links.length}</span>}
             </div>
+            {links.length > 0 && (
+                <div className="flex flex-col sm:flex-row gap-3 mb-6">
+                    <input value={query} onChange={(e) => setQuery(e.target.value)} aria-label="Filter links" placeholder="Filter by name or text" className={`${field} flex-1`} />
+                    <select value={type} onChange={(e) => setType(e.target.value)} aria-label="Type" className={field}>
+                        <option value="all">All types</option><option value="text">Text</option><option value="file">Files</option>
+                    </select>
+                    <select value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Sort" className={field}>
+                        {Object.entries(SORTS).map(([key, [label]]) => <option key={key} value={key}>{label}</option>)}
+                    </select>
+                </div>
+            )}
+
+            {shown.length === 0 ? (
+                <div className="glass rounded-2xl p-12 text-center">
+                    <p className="text-lg text-white mb-4">{links.length ? 'No links match' : 'You have no active links'}</p>
+                    {links.length === 0 && <Link to="/" className="inline-block px-6 py-3 btn-primary text-white font-semibold rounded-lg">Create a link</Link>}
+                </div>
+            ) : (
+                <ul className="space-y-3">
+                    {shown.map((l) => {
+                        const Icon = l.type === 'text' ? FileText : File;
+                        return (
+                            <li key={l.uniqueId} className="glass rounded-xl p-5 flex flex-col sm:flex-row sm:items-center gap-4">
+                                <div className="flex-1 min-w-0">
+                                    <Link to={`/view/${l.uniqueId}`} className="flex items-center gap-2 text-white font-semibold hover:text-primary-300">
+                                        <Icon className="w-5 h-5 text-primary-400 shrink-0" /><span className="truncate">{title(l)}</span>
+                                    </Link>
+                                    <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-gray-400 mt-2">
+                                        <span className="flex items-center gap-1"><Clock className="w-4 h-4" />{formatExpiryTime(l.expiresAt)}</span>
+                                        <span className="flex items-center gap-1"><Eye className="w-4 h-4" />{viewSummary(l)}</span>
+                                        <span>Created {new Date(l.createdAt).toLocaleDateString()}</span>
+                                        {l.type === 'file' && <span>{formatFileSize(l.fileSize)}</span>}
+                                        {l.hasPassword && <span className="flex items-center gap-1"><Lock className="w-4 h-4" />Password</span>}
+                                        {l.isOneTime && <span className="flex items-center gap-1"><Flame className="w-4 h-4" />One-time</span>}
+                                        {l.restricted && <span className="flex items-center gap-1"><Users className="w-4 h-4" />{l.recipientCount} {l.recipientCount === 1 ? 'person' : 'people'}</span>}
+                                        {STATUS[l.indexStatus] && <span className="text-emerald-300">{STATUS[l.indexStatus]}</span>}
+                                    </div>
+                                    {l.indexStatus === 'failed' && <p className="text-sm text-amber-300 mt-2">Not searchable: {l.indexError}</p>}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1 shrink-0">
+                                    <Link to={`/my-links/${l.uniqueId}/access`} className="px-3 py-2 glass-hover text-sm text-gray-200 rounded-lg">Manage access</Link>
+                                    {(l.canSearch || l.searchable) && (
+                                        <button type="button" onClick={() => toggleSearch(l)} className="px-3 py-2 glass-hover text-sm text-gray-200 rounded-lg">
+                                            {l.searchable ? 'Turn off search' : 'Make searchable'}
+                                        </button>
+                                    )}
+                                    <Link to={`/success/${l.uniqueId}`} aria-label="Show QR code" title="Show QR code" className="p-2 glass-hover text-gray-200 rounded-lg"><QrCode className="w-5 h-5" /></Link>
+                                    <button type="button" onClick={() => copy(l)} aria-label="Copy link" title="Copy link" className="p-2 glass-hover text-gray-200 rounded-lg"><Copy className="w-5 h-5" /></button>
+                                    <button type="button" onClick={() => remove(l)} aria-label="Delete link" title="Delete link" className="p-2 glass-hover text-red-400 rounded-lg"><Trash2 className="w-5 h-5" /></button>
+                                </div>
+                            </li>
+                        );
+                    })}
+                </ul>
+            )}
         </div>
     );
 }

@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { useAuth } from '../contexts/AuthContext';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
+import GoogleButton from '../components/GoogleButton';
+import { useAuth } from '../hooks/useAuth';
 import { UserPlus, Mail, Lock, Home, Sparkles } from 'lucide-react';
 
 export default function Register() {
@@ -11,6 +12,7 @@ export default function Register() {
     const [error, setError] = useState('');
     const { register } = useAuth();
     const navigate = useNavigate();
+    const from = useLocation().state?.from || '/';
 
     const handleSubmit = async (e) => {
         e.preventDefault();
@@ -21,18 +23,15 @@ export default function Register() {
             return;
         }
 
-        if (password.length < 6) {
-            setError('Password must be at least 6 characters');
+        if (password.length < 8) {
+            setError('Password must be at least 8 characters');
             return;
         }
 
         setLoading(true);
-        const result = await register(email, password);
+        const ok = await register(email, password);
         setLoading(false);
-
-        if (result.success) {
-            navigate('/');
-        }
+        if (ok) navigate(from);
     };
 
     return (
@@ -95,7 +94,8 @@ export default function Register() {
                                         className="w-full pl-11 pr-4 py-3.5 glass rounded-xl text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-primary-500 transition-all border border-white/5 focus:border-primary-500/50"
                                         placeholder="••••••••"
                                         required
-                                        minLength={6}
+                                        minLength={8}
+                                        autoComplete="new-password"
                                     />
                                 </div>
                             </div>
@@ -113,7 +113,8 @@ export default function Register() {
                                         className="w-full pl-11 pr-4 py-3.5 glass rounded-xl text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-primary-500 transition-all border border-white/5 focus:border-primary-500/50"
                                         placeholder="••••••••"
                                         required
-                                        minLength={6}
+                                        minLength={8}
+                                        autoComplete="new-password"
                                     />
                                 </div>
                             </div>
@@ -133,11 +134,12 @@ export default function Register() {
                                 )}
                             </button>
                         </form>
+                        <GoogleButton returnTo={from} />
 
                         <div className="mt-8 text-center space-y-4">
                             <p className="text-gray-400">
                                 Already have an account?{' '}
-                                <Link to="/login" className="text-primary-400 hover:text-primary-300 font-semibold transition-colors">
+                                <Link to="/login" state={{ from }} className="text-primary-400 hover:text-primary-300 font-semibold transition-colors">
                                     Login
                                 </Link>
                             </p>

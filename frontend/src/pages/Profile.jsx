@@ -1,189 +1,99 @@
-import { useState, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useCallback, useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import toast from 'react-hot-toast';
-import { User, Mail, Lock, ArrowLeft, Save } from 'lucide-react';
-import api from '../utils/api';
+import Loading from '../components/Loading';
+import { useConfig } from '../hooks/useConfig';
+import { endOtherSessions, errorMessage, getProfile, sendVerification, updateEmail, updatePassword } from '../utils/api';
+import { formatDate } from '../utils/dates';
+
+const field = 'w-full px-4 py-3 input-field rounded-xl';
+const button = 'px-5 py-2.5 btn-primary text-white font-semibold rounded-lg disabled:opacity-50';
+const Section = ({ title, children }) => <section className="glass rounded-2xl p-6"><h2 className="text-lg font-semibold text-white mb-4">{title}</h2>{children}</section>;
+
+function device(userAgent) {
+    const browser = [['Edg', 'Edge'], ['OPR', 'Opera'], ['Firefox', 'Firefox'], ['Chrome', 'Chrome'], ['Safari', 'Safari']].find(([k]) => userAgent?.includes(k))?.[1] ?? 'Unknown browser';
+    const system = ['Android', 'iPhone', 'iPad', 'Windows', 'Mac', 'Linux'].find((k) => userAgent?.includes(k));
+    return system ? `${browser} on ${system}` : browser;
+}
 
 export default function Profile() {
-    const navigate = useNavigate();
+    const config = useConfig();
+    const [params] = useSearchParams();
     const [profile, setProfile] = useState(null);
+    const [failed, setFailed] = useState('');
     const [email, setEmail] = useState('');
-    const [currentPassword, setCurrentPassword] = useState('');
-    const [newPassword, setNewPassword] = useState('');
-    const [confirmPassword, setConfirmPassword] = useState('');
-    const [loading, setLoading] = useState(false);
+    const [emailPassword, setEmailPassword] = useState('');
+    const [current, setCurrent] = useState('');
+    const [next, setNext] = useState('');
+    const [busy, setBusy] = useState(false);
 
-    useEffect(() => {
-        loadProfile();
-    }, []);
+    const load = useCallback(() => getProfile().then(setProfile).catch((error) => setFailed(errorMessage(error))), []);
+    useEffect(() => { load(); }, [load]);
 
-    const loadProfile = async () => {
+    const run = async (action, message, done) => {
+        setBusy(true);
         try {
-            const response = await api.get('/profile');
-            setProfile(response.data);
-            setEmail(response.data.email);
+            const result = await action();
+            toast.success(message ?? result.message);
+            done?.();
+            await load();
         } catch (error) {
-            toast.error('Failed to load profile');
-            navigate('/login');
-        }
-    };
-
-    const handleUpdateEmail = async (e) => {
-        e.preventDefault();
-        setLoading(true);
-
-        try {
-            await api.put('/profile/email', { email });
-            toast.success('Email updated successfully');
-            loadProfile();
-        } catch (error) {
-            toast.error(error.response?.data?.error || 'Failed to update email');
+            toast.error(errorMessage(error));
         } finally {
-            setLoading(false);
+            setBusy(false);
         }
     };
 
-    const handleChangePassword = async (e) => {
-        e.preventDefault();
-
-        if (newPassword !== confirmPassword) {
-            toast.error('Passwords do not match');
-            return;
-        }
-
-        setLoading(true);
-
-        try {
-            await api.put('/profile/password', { currentPassword, newPassword });
-            toast.success('Password changed successfully');
-            setCurrentPassword('');
-            setNewPassword('');
-            setConfirmPassword('');
-        } catch (error) {
-            toast.error(error.response?.data?.error || 'Failed to change password');
-        } finally {
-            setLoading(false);
-        }
-    };
-
-    if (!profile) {
-        return (
-            <div className="min-h-screen flex items-center justify-center">
-                <div className="w-8 h-8 border-4 border-blue-500 border-t-transparent rounded-full animate-spin"></div>
-            </div>
-        );
-    }
+    if (failed) return <p role="alert" className="p-10 text-center text-red-300">{failed}</p>;
+    if (!profile || !config) return <Loading />;
 
     return (
-        <div className="min-h-screen p-6 pt-24 relative z-10">
-            <div className="max-w-2xl mx-auto">
-                {/* Header */}
-                <div className="mb-8">
-                    <button
-                        onClick={() => navigate('/')}
-                        className="inline-flex items-center gap-2 text-gray-400 hover:text-white transition-colors mb-4"
-                    >
-                        <ArrowLeft className="w-4 h-4" />
-                        Back to Home
-                    </button>
-                    <h1 className="text-4xl font-bold text-white mb-2">Profile Settings</h1>
-                    <p className="text-gray-400">Manage your account settings and preferences</p>
-                </div>
-
-                {/* Profile Info Card */}
-                <div className="glass rounded-2xl p-6 mb-6">
-                    <div className="flex items-center gap-4 mb-4">
-                        <div className="w-16 h-16 bg-gradient-to-br from-blue-500 to-purple-600 rounded-full flex items-center justify-center">
-                            <User className="w-8 h-8 text-white" />
-                        </div>
-                        <div>
-                            <h2 className="text-xl font-semibold text-white">{profile.email}</h2>
-                            <p className="text-gray-400 text-sm">
-                                Member since {new Date(profile.created_at).toLocaleDateString()}
-                            </p>
-                        </div>
-                    </div>
-                </div>
-
-                {/* Update Email */}
-                <div className="glass rounded-2xl p-6 mb-6">
-                    <h3 className="text-lg font-semibold text-white mb-4">Update Email</h3>
-                    <form onSubmit={handleUpdateEmail} className="space-y-4">
-                        <div className="relative">
-                            <Mail className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-gray-500" />
-                            <input
-                                type="email"
-                                value={email}
-                                onChange={(e) => setEmail(e.target.value)}
-                                className="w-full pl-12 pr-4 py-3 glass rounded-xl text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-blue-500 transition-all border border-white/5"
-                                required
-                            />
-                        </div>
-                        <button
-                            type="submit"
-                            disabled={loading || email === profile.email}
-                            className="w-full py-3 bg-gradient-to-r from-blue-600 to-purple-600 text-white rounded-xl font-semibold hover:shadow-lg transition-all disabled:opacity-50 flex items-center justify-center gap-2"
-                        >
-                            <Save className="w-5 h-5" />
-                            Update Email
-                        </button>
-                    </form>
-                </div>
-
-                {/* Change Password */}
-                <div className="glass rounded-2xl p-6">
-                    <h3 className="text-lg font-semibold text-white mb-4">Change Password</h3>
-                    <form onSubmit={handleChangePassword} className="space-y-4">
-                        <div className="relative">
-                            <Lock className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-gray-500" />
-                            <input
-                                type="password"
-                                value={currentPassword}
-                                onChange={(e) => setCurrentPassword(e.target.value)}
-                                placeholder="Current password"
-                                className="w-full pl-12 pr-4 py-3 glass rounded-xl text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-blue-500 transition-all border border-white/5"
-                                required
-                            />
-                        </div>
-                        <div className="relative">
-                            <Lock className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-gray-500" />
-                            <input
-                                type="password"
-                                value={newPassword}
-                                onChange={(e) => setNewPassword(e.target.value)}
-                                placeholder="New password"
-                                className="w-full pl-12 pr-4 py-3 glass rounded-xl text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-blue-500 transition-all border border-white/5"
-                                required
-                                minLength={6}
-                            />
-                        </div>
-                        <div className="relative">
-                            <Lock className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-gray-500" />
-                            <input
-                                type="password"
-                                value={confirmPassword}
-                                onChange={(e) => setConfirmPassword(e.target.value)}
-                                placeholder="Confirm new password"
-                                className="w-full pl-12 pr-4 py-3 glass rounded-xl text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-blue-500 transition-all border border-white/5"
-                                required
-                            />
-                        </div>
-                        {newPassword && confirmPassword && (
-                            <div className={`text-sm ${newPassword === confirmPassword ? 'text-green-400' : 'text-red-400'}`}>
-                                {newPassword === confirmPassword ? '✓ Passwords match' : '✗ Passwords do not match'}
-                            </div>
-                        )}
-                        <button
-                            type="submit"
-                            disabled={loading}
-                            className="w-full py-3 bg-gradient-to-r from-green-600 to-emerald-600 text-white rounded-xl font-semibold hover:shadow-lg transition-all disabled:opacity-50 flex items-center justify-center gap-2"
-                        >
-                            <Lock className="w-5 h-5" />
-                            Change Password
-                        </button>
-                    </form>
-                </div>
+        <div className="max-w-2xl mx-auto p-4 py-10 space-y-6">
+            <div>
+                <h1 className="text-3xl font-bold text-white mb-1">Profile</h1>
+                <p className="text-gray-400 break-words">{profile.email}, member since {new Date(profile.createdAt).toLocaleDateString()}</p>
             </div>
+            {params.get('notice') === 'password_removed' && (
+                <p role="status" className="p-4 bg-amber-500/10 border border-amber-500/30 rounded-xl text-amber-200 text-sm">
+                    This account had a password, but nobody had confirmed the email. For your safety the old password was removed when you used Google. You can set a new one below.
+                </p>
+            )}
+
+            <Section title="Email">
+                {profile.emailVerified ? <p className="text-emerald-300 text-sm mb-4">Confirmed</p> : (
+                    <div className="mb-4">
+                        <p className="text-amber-300 text-sm mb-3">Not confirmed. You need this to open links shared with you by email.</p>
+                        {config.emails && <button type="button" disabled={busy} onClick={() => run(sendVerification)} className={button}>Send confirmation email</button>}
+                    </div>
+                )}
+                {config.emails && (
+                    <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); run(() => updateEmail(email, emailPassword), undefined, () => { setEmail(''); setEmailPassword(''); }); }}>
+                        <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} aria-label="New email" placeholder="New email address" className={field} />
+                        {profile.hasPassword && email && <input type="password" required value={emailPassword} onChange={(e) => setEmailPassword(e.target.value)} aria-label="Current password" placeholder="Current password" autoComplete="current-password" className={field} />}
+                        <button type="submit" disabled={busy || !email} className={button}>Change email</button>
+                    </form>
+                )}
+            </Section>
+
+            <Section title={profile.hasPassword ? 'Change password' : 'Set a password'}>
+                <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); run(() => updatePassword(current, next), 'Password saved. Other devices were logged out.', () => { setCurrent(''); setNext(''); }); }}>
+                    {profile.hasPassword && <input type="password" required value={current} onChange={(e) => setCurrent(e.target.value)} aria-label="Current password" placeholder="Current password" autoComplete="current-password" className={field} />}
+                    <input type="password" required minLength={8} value={next} onChange={(e) => setNext(e.target.value)} aria-label="New password" placeholder="New password (8 characters or more)" autoComplete="new-password" className={field} />
+                    <button type="submit" disabled={busy} className={button}>Save password</button>
+                </form>
+            </Section>
+
+            <Section title="Where you are logged in">
+                <ul className="space-y-3 mb-4">
+                    {profile.sessions.map((s) => (
+                        <li key={s.id} className="flex justify-between gap-4 text-sm">
+                            <span className="text-gray-200">{device(s.userAgent)}</span>
+                            <span className="text-gray-400 text-right">{s.current ? 'This device' : `Last used ${formatDate(s.lastSeenAt)}`}</span>
+                        </li>
+                    ))}
+                </ul>
+                {profile.sessions.length > 1 && <button type="button" disabled={busy} onClick={() => run(endOtherSessions, 'Other devices were logged out')} className={button}>Log out other devices</button>}
+            </Section>
         </div>
     );
 }

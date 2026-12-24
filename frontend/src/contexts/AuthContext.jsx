@@ -1,104 +1,69 @@
-import { createContext, useContext, useState, useEffect } from 'react';
-import { getCurrentUser, login as apiLogin, logout as apiLogout, register as apiRegister } from '../utils/api';
+import { useEffect, useState } from 'react';
 import toast from 'react-hot-toast';
+import { AuthContext } from '../hooks/useAuth';
+import * as api from '../utils/api';
+import { clearAnonymousLinks, getAnonymousLinks } from '../utils/anonymousLinks';
 
-const AuthContext = createContext(null);
-
-export const useAuth = () => {
-    const context = useContext(AuthContext);
-    if (!context) {
-        throw new Error('useAuth must be used within AuthProvider');
+async function claimAnonymousLinks() {
+    const links = getAnonymousLinks();
+    if (links.length === 0) return;
+    try {
+        const { claimed } = await api.claimLinks(links);
+        clearAnonymousLinks();
+        if (claimed) toast.success(`Added ${claimed} earlier ${claimed === 1 ? 'link' : 'links'} to your account`);
+    } catch {
+        // Kept in this browser and tried again at the next login.
     }
-    return context;
-};
+}
 
-export const AuthProvider = ({ children }) => {
+export function AuthProvider({ children }) {
     const [user, setUser] = useState(null);
     const [loading, setLoading] = useState(true);
 
-    // Check if user is logged in on mount
     useEffect(() => {
-        checkAuth();
+        localStorage.removeItem('authToken'); // v1 stored the session where any script could read it
+        (async () => {
+            try {
+                const { user: current } = await api.getCurrentUser();
+                if (current) await claimAnonymousLinks(); // after Google sends the browser back here
+                setUser(current);
+            } catch {
+                // Shown as logged out. Pages report their own errors.
+            } finally {
+                setLoading(false);
+            }
+        })();
     }, []);
 
-    const checkAuth = async () => {
+    const signIn = (request, success) => async (email, password) => {
         try {
-            const data = await getCurrentUser();
-            setUser(data.user);
+            const { user: signedIn } = await request(email, password);
+            await claimAnonymousLinks();
+            setUser(signedIn);
+            toast.success(success);
+            return true;
         } catch (error) {
-            setUser(null);
-        } finally {
-            setLoading(false);
+            toast.error(api.errorMessage(error));
+            return false;
         }
     };
 
-    const syncAnonymousLinks = async () => {
-        try {
-            const anonymousLinks = JSON.parse(localStorage.getItem('anonymousLinks') || '[]');
-            if (anonymousLinks.length > 0) {
-                const { claimLinks } = await import('../utils/api');
-                await claimLinks(anonymousLinks);
-                localStorage.removeItem('anonymousLinks');
-                toast.success('Synced your anonymous links!');
-            }
-        } catch (error) {
-            console.error('Failed to sync links:', error);
-        }
-    };
-
-    const login = async (email, password) => {
-        try {
-            const data = await apiLogin(email, password);
-            if (data.token) {
-                localStorage.setItem('authToken', data.token);
-            }
-            setUser(data.user);
-            await syncAnonymousLinks();
-            toast.success('Logged in successfully!');
-            return { success: true };
-        } catch (error) {
-            const message = error.response?.data?.error || 'Login failed';
-            toast.error(message);
-            return { success: false, error: message };
-        }
-    };
-
-    const register = async (email, password) => {
-        try {
-            const data = await apiRegister(email, password);
-            if (data.token) {
-                localStorage.setItem('authToken', data.token);
-            }
-            setUser(data.user);
-            await syncAnonymousLinks();
-            toast.success('Account created successfully!');
-            return { success: true };
-        } catch (error) {
-            const message = error.response?.data?.error || 'Registration failed';
-            toast.error(message);
-            return { success: false, error: message };
-        }
-    };
+    const refresh = async () => setUser((await api.getCurrentUser()).user);
 
     const logout = async () => {
         try {
-            await apiLogout();
-            localStorage.removeItem('authToken');
+            await api.logout();
             setUser(null);
-            toast.success('Logged out successfully');
+            toast.success('Logged out');
         } catch (error) {
-            toast.error('Logout failed');
+            toast.error(api.errorMessage(error));
         }
     };
 
     const value = {
-        user,
-        loading,
-        login,
-        register,
-        logout,
-        isAuthenticated: !!user,
+        user, loading, logout, refresh, isAuthenticated: Boolean(user),
+        login: signIn(api.login, 'Logged in'),
+        register: signIn(api.register, 'Account created'),
     };
-
     return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
-};
+}
