@@ -142,3 +142,8 @@ firebase-service-account.json
 
 # Uploads directory
 uploads/
+
+# LinkVault local data
+.uploads/
+.data/
+dist/

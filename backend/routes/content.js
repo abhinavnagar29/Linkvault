@@ -1,112 +1,70 @@
 import express from 'express';
 import bcrypt from 'bcrypt';
-import pool from '../config/database.js';
+import { HttpError, wrap } from '../middleware/errors.js';
+import { checkAccess, claimView, findLink, isOwner } from '../services/access.js';
+import storage from '../services/storage.js';
+import { countsAccounts, findVisitor, rememberVisitor } from '../services/visitors.js';
 
-const router = express.Router();
+// How much is left of a limit, or null when there is none.
+const left = (limit, used) => (limit == null ? null : Math.max(0, limit - used));
+const fewest = (...values) => values.filter((v) => v !== null).sort((a, b) => a - b)[0] ?? null;
 
-// GET /api/content/:id - Retrieve content by unique ID
-router.get('/:id', async (req, res) => {
-    try {
-        const { id } = req.params;
-        const { password } = req.query;
+export default function contentRoutes(limits) {
+    const router = express.Router();
 
-        // Fetch content from database
-        console.log(`Fetching content for ID: ${id}`);
-        const query = `
-      SELECT * FROM links 
-      WHERE unique_id = $1 AND deleted_at IS NULL
-    `;
+    // Access is settled before the password limiter, so someone who was not invited can neither guess
+    // the password nor use up the attempts of people who were.
+    const loadLink = wrap(async (req, res, next) => {
+        req.link = await findLink(req.params.id);
+        req.visitor = findVisitor(req);
+        Object.assign(req, await checkAccess(req.link, req.user, req.visitor));
+        next();
+    });
 
-        const result = await pool.query(query, [id]);
-
-        if (result.rows.length === 0) {
-            return res.status(404).json({
-                error: 'Content not found or has been deleted'
-            });
-        }
-
-        const link = result.rows[0];
-
-        // Check if expired
-        if (new Date(link.expires_at) < new Date()) {
-            return res.status(410).json({
-                error: 'This link has expired'
-            });
-        }
-
-        // Check password if protected
-        if (link.password_hash) {
-            if (!password) {
-                return res.status(401).json({
-                    error: 'Password required',
-                    requiresPassword: true
-                });
-            }
-
-            const isValid = await bcrypt.compare(password, link.password_hash);
-            console.log(`Password validation for ${id}: ${isValid ? 'Success' : 'Failed'}`);
-            if (!isValid) {
-                return res.status(401).json({
-                    error: 'Incorrect password'
-                });
-            }
-        }
-
-        // Check max views limit
-        if (link.max_views && link.view_count >= link.max_views) {
-            return res.status(410).json({
-                error: 'This link has reached its maximum view count'
-            });
-        }
-
-        // Increment view/download count
-        const updateQuery = `
-      UPDATE links 
-      SET view_count = view_count + 1,
-          download_count = CASE WHEN type = 'file' THEN download_count + 1 ELSE download_count END
-      WHERE unique_id = $1
-    `;
-        await pool.query(updateQuery, [id]);
-
-        // If one-time view, mark as deleted
-        if (link.is_one_time) {
-            const deleteQuery = `
-        UPDATE links 
-        SET deleted_at = CURRENT_TIMESTAMP 
-        WHERE unique_id = $1
-      `;
-            await pool.query(deleteQuery, [id]);
-        }
-
-        // Return content
-        const response = {
+    // Describes the link without using up a view, so the page can warn before a limited link is spent.
+    router.get('/:id', loadLink, (req, res) => {
+        const { link, recipient, returning } = req;
+        const owner = isOwner(link, req.user);
+        const locked = Boolean(link.password_hash) && !owner;
+        const people = link.count_by !== 'opens';
+        if (people && !owner && !countsAccounts(link)) rememberVisitor(req, res);
+        const own = left(recipient?.max_views, recipient?.view_count);
+        res.json({
             type: link.type,
-            expiresAt: link.expires_at,
-            viewCount: link.view_count + 1,
-            isOneTime: link.is_one_time,
-            link_name: link.link_name,
-        };
+            name: locked ? null : link.link_name || link.file_name,
+            requiresPassword: locked,
+            isOneTime: Boolean(link.is_one_time),
+            isOwner: owner,
+            restricted: link.restricted,
+            viewsLeft: people ? own : fewest(own, left(link.max_views, link.view_count)),
+            // Places for new people. Someone who already has one is not using up another.
+            placesLeft: people && !returning ? left(link.max_views, link.viewer_count) : null,
+            expiresAt: recipient?.expires_at ?? link.expires_at,
+        });
+    });
 
-        if (link.type === 'text') {
-            response.content = link.content;
-        } else {
-            response.fileUrl = link.file_url;
-            response.fileName = link.file_name;
-            response.fileSize = link.file_size;
-            response.fileType = link.file_type;
-            response.downloadCount = link.download_count + 1;
-            console.log('Sending file URL to frontend:', link.file_url);
+    // POST because it changes state, and because a password must never appear in a URL or access log.
+    router.post('/:id/open', loadLink, limits.unlock, wrap(async (req, res) => {
+        let { link } = req;
+        const owner = isOwner(link, req.user);
+        if (!owner) {
+            if (link.password_hash && !(await bcrypt.compare(String(req.body.password ?? ''), link.password_hash))) {
+                throw new HttpError(401, req.body.password ? 'Incorrect password' : 'Password required', { requiresPassword: true });
+            }
+            if (link.type === 'file' && link.storage_key && !storage) throw new HttpError(503, 'File storage is not available right now');
+            link = await claimView(link.id, req.user, req.visitor);
         }
 
-        res.json(response);
-
-    } catch (error) {
-        console.error('Content retrieval error:', error);
-        res.status(500).json({
-            error: 'Failed to retrieve content',
-            message: process.env.NODE_ENV === 'development' ? error.message : undefined
+        const body = {
+            type: link.type, name: link.link_name || link.file_name, isOneTime: Boolean(link.is_one_time), isOwner: owner,
+            viewCount: link.view_count, viewerCount: link.count_by === 'opens' ? null : link.viewer_count, expiresAt: req.recipient?.expires_at ?? link.expires_at,
+        };
+        if (link.type === 'text') return res.json({ ...body, content: link.content });
+        res.json({
+            ...body, fileName: link.file_name, fileSize: Number(link.file_size), fileType: link.file_type, downloadCount: link.download_count,
+            fileUrl: link.storage_key ? storage?.url(link.storage_key, link.file_name) : link.file_url,
         });
-    }
-});
+    }));
 
-export default router;
+    return router;
+}

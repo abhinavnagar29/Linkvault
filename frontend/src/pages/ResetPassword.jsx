@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import { Lock, Eye, EyeOff, CheckCircle } from 'lucide-react';
-import api from '../utils/api';
+import { errorMessage, resetPassword } from '../utils/api';
 
 export default function ResetPassword() {
     const { token } = useParams();
@@ -20,22 +20,19 @@ export default function ResetPassword() {
             return;
         }
 
-        if (newPassword.length < 6) {
-            toast.error('Password must be at least 6 characters');
+        if (newPassword.length < 8) {
+            toast.error('Password must be at least 8 characters');
             return;
         }
 
         setLoading(true);
 
         try {
-            await api.post('/auth/reset-password', {
-                token,
-                newPassword
-            });
-            toast.success('Password reset successful!');
-            setTimeout(() => navigate('/login'), 2000);
+            await resetPassword(token, newPassword);
+            toast.success('Password updated. Please log in.');
+            navigate('/login');
         } catch (error) {
-            toast.error(error.response?.data?.error || 'Failed to reset password');
+            toast.error(errorMessage(error));
         } finally {
             setLoading(false);
         }

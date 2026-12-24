@@ -1,40 +1,12 @@
-import { verifyToken } from '../config/jwt.js';
+import { findSession } from '../services/sessions.js';
+import { HttpError, wrap } from './errors.js';
 
-// Middleware to authenticate requests with JWT
-export const authenticateToken = (req, res, next) => {
-    // Check cookie first, then Authorization header
-    let token = req.cookies?.token;
-
-    if (!token) {
-        const authHeader = req.headers.authorization;
-        if (authHeader && authHeader.startsWith('Bearer ')) {
-            token = authHeader.substring(7);
-        }
-    }
-
-    if (!token) {
-        return res.status(401).json({ error: 'Authentication required' });
-    }
-
-    const decoded = verifyToken(token);
-    if (!decoded) {
-        return res.status(401).json({ error: 'Invalid or expired token' });
-    }
-
-    req.userId = decoded.userId;
+export const loadUser = wrap(async (req, res, next) => {
+    req.session = await findSession(req);
+    req.user = req.session?.user ?? null;
+    req.userId = req.user?.id;
     next();
-};
+});
 
-// Optional authentication - doesn't fail if no token
-export const optionalAuth = (req, res, next) => {
-    const token = req.cookies?.token;
-
-    if (token) {
-        const decoded = verifyToken(token);
-        if (decoded) {
-            req.userId = decoded.userId;
-        }
-    }
-
-    next();
-};
+export const requireUser = (req, res, next) =>
+    next(req.userId ? undefined : new HttpError(401, 'Please log in first'));

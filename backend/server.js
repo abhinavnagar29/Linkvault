@@ -1,131 +1,40 @@
-import express from 'express';
-import cors from 'cors';
-import cookieParser from 'cookie-parser';
-import dotenv from 'dotenv';
-import pool, { initializeDatabase } from './config/database.js';
-import uploadRouter from './routes/upload.js';
-import contentRouter from './routes/content.js';
-import deleteRouter from './routes/delete.js';
-import authRouter from './routes/auth.js';
-import myLinksRouter from './routes/my-links.js';
-import profileRouter from './routes/profile.js';
-import { errorHandler } from './middleware/validation.js';
-import { startCleanupJob } from './jobs/cleanup.js';
+import { createApp } from './app.js';
+import config, { assertConfig } from './config/env.js';
+import { migrate } from './db/migrate.js';
+import pool from './db/pool.js';
+import { aiEnabled } from './services/ai.js';
+import { kickIndexer } from './services/indexer.js';
+import { sweep } from './services/links.js';
+import storage from './services/storage.js';
 
-dotenv.config();
+const TEN_MINUTES = 10 * 60 * 1000;
 
-const app = express();
-const PORT = process.env.PORT || 3000;
+// Expiry is enforced on every read, so this only reclaims space. It also resumes interrupted indexing.
+const maintain = () => sweep()
+    .then(({ expired, filesRemoved }) => { if (expired || filesRemoved) console.log(`Cleanup: ${expired} expired, ${filesRemoved} files removed`); })
+    .then(kickIndexer)
+    .catch((error) => console.error('Cleanup failed:', error.message));
 
-// Middleware
-// Middleware
-const allowedOrigins = (process.env.FRONTEND_URL || 'http://localhost:5173').split(',');
+async function start() {
+    assertConfig();
+    await migrate();
+    const server = createApp().listen(config.port, () => {
+        console.log(`LinkVault API on port ${config.port} | storage: ${storage?.name ?? 'none'} | document search: ${aiEnabled() ? 'on' : 'off'}`);
+    });
+    maintain();
+    const timer = setInterval(maintain, TEN_MINUTES);
 
-app.use(cors({
-    origin: function (origin, callback) {
-        // Allow requests with no origin (like mobile apps or curl requests)
-        if (!origin) return callback(null, true);
-
-        // If FRONTEND_URL is set to '*', allow everything
-        if (process.env.FRONTEND_URL === '*') {
-            return callback(null, true);
-        }
-
-        const allowedOrigins = (process.env.FRONTEND_URL || 'http://localhost:5173').split(',');
-
-        // Check if origin is in the allowed list
-        if (allowedOrigins.indexOf(origin) !== -1) {
-            return callback(null, true);
-        }
-
-        // Allow any Vercel deployment (for previews)
-        if (origin.endsWith('.vercel.app')) {
-            return callback(null, true);
-        }
-
-        // In development, allow any localhost origin
-        if (process.env.NODE_ENV === 'development' && origin.match(/^http:\/\/localhost:\d+$/)) {
-            return callback(null, true);
-        }
-
-        const msg = 'The CORS policy for this site does not allow access from the specified Origin.';
-        return callback(new Error(msg), false);
-    },
-    credentials: true,
-}));
-app.use(cookieParser());
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-
-// Health check endpoint
-app.use('/health', (req, res) => {
-    res.json({ status: 'ok', timestamp: new Date().toISOString() });
-});
-
-// API Routes
-app.use('/api/auth', authRouter);
-app.use('/api/upload', uploadRouter);
-app.use('/api/content', contentRouter);
-app.use('/api/delete', deleteRouter);
-app.use('/api/my-links', myLinksRouter);
-app.use('/api/profile', profileRouter);
-
-// Error handling middleware
-app.use(errorHandler);
-
-// 404 handler
-app.use((req, res) => {
-    res.status(404).json({ error: 'Endpoint not found' });
-});
-
-// Initialize database and start server
-async function startServer() {
-    try {
-        // Initialize database schema
-        await initializeDatabase();
-
-        // Start cleanup job
-        startCleanupJob();
-
-        // Start server
-        app.listen(PORT, () => {
-            console.log(`
-╔════════════════════════════════════════╗
-║                                        ║
-║        LinkVault Backend        ║
-║                                        ║
-║  Server running on port ${PORT}         ║
-║  Environment: ${process.env.NODE_ENV || 'development'}              ║
-║                                        ║
-║  API Endpoints:                        ║
-║  POST   /api/auth/register             ║
-║  POST   /api/auth/login                ║
-║  POST   /api/upload                    ║
-║  GET    /api/content/:id               ║
-║  GET    /api/my-links                  ║
-║  DELETE /api/delete/:id                ║
-║  GET    /health                        ║
-║                                        ║
-╚════════════════════════════════════════╝
-      `);
-        });
-    } catch (error) {
-        console.error('Failed to start server:', error);
-        process.exit(1);
-    }
+    const stop = () => {
+        clearInterval(timer);
+        server.close(() => pool.end().finally(() => process.exit(0)));
+        setTimeout(() => process.exit(1), 10_000).unref();
+    };
+    process.once('SIGTERM', stop);
+    process.once('SIGINT', stop);
 }
 
-// Handle graceful shutdown
-process.on('SIGTERM', async () => {
-    console.log('SIGTERM received, shutting down gracefully...');
-    await pool.end();
-    process.exit(0);
+start().catch((error) => {
+    console.error('Could not start:', error.message || error.code || error);
+    if (/certificate/i.test(error.message)) console.error('If this database uses a self-signed certificate (Render Postgres does), set DATABASE_SSL=no-verify.');
+    process.exit(1);
 });
-
-process.on('SIGINT', async () => {
-    console.log('SIGINT received, shutting down gracefully...');
-    await pool.end();
-    process.exit(0);
-});
-
-startServer();

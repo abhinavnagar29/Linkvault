@@ -1,13 +1,35 @@
-import React, { useState, useEffect } from 'react';
+import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import toast from 'react-hot-toast';
-import { Upload, FileText, Lock, Shield, Zap, Link2, User, ChevronDown, Sparkles } from 'lucide-react';
-import { uploadContent } from '../utils/api';
-import { useAuth } from '../contexts/AuthContext';
+import { ChevronDown, FileText, Lock, Upload } from 'lucide-react';
+import RecipientList from '../components/RecipientList';
+import { emptyRecipient } from '../utils/recipients';
+import { useConfig } from '../hooks/useConfig';
+import { rememberAnonymousLink } from '../utils/anonymousLinks';
+import { errorMessage, uploadContent } from '../utils/api';
+import { fromLocalInput, inOneMonth, toLocalInput } from '../utils/dates';
+import { formatFileSize } from '../utils/helpers';
+import { detectLanguage, LANGUAGES } from '../utils/language';
+import { useAuth } from '../hooks/useAuth';
+
+function Toggle({ label, hint, checked, onChange }) {
+    return (
+        <label className="flex items-center justify-between gap-4 p-4 bg-slate-700/30 rounded-xl cursor-pointer">
+            <span>
+                <span className="block text-gray-200 text-sm font-medium">{label}</span>
+                {hint && <span className="block text-gray-400 text-xs mt-1">{hint}</span>}
+            </span>
+            <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} className="w-5 h-5 shrink-0 accent-cyan-500" />
+        </label>
+    );
+}
+
+const PRESETS = { '10min': 10 * 60_000, '1hour': 60 * 60_000, '1day': 24 * 60 * 60_000, '1week': 7 * 24 * 60 * 60_000 };
 
 export default function Home() {
     const navigate = useNavigate();
-    const { user, isAuthenticated } = useAuth();
+    const { isAuthenticated } = useAuth();
+    const config = useConfig();
     const [uploadType, setUploadType] = useState('text');
     const [content, setContent] = useState('');
     const [file, setFile] = useState(null);
@@ -15,27 +37,43 @@ export default function Home() {
     const [expiryPreset, setExpiryPreset] = useState('1hour');
     const [customExpiry, setCustomExpiry] = useState('');
     const [maxViews, setMaxViews] = useState('');
+    const [countBy, setCountBy] = useState('browsers');
     const [showCustomViews, setShowCustomViews] = useState(false);
     const [linkName, setLinkName] = useState('');
     const [isOneTime, setIsOneTime] = useState(false);
-    const [previousMaxViews, setPreviousMaxViews] = useState('');
+    const [searchable, setSearchable] = useState(false);
+    const [restricted, setRestricted] = useState(false);
+    const [people, setPeople] = useState(() => [emptyRecipient()]);
     const [loading, setLoading] = useState(false);
     const [dragActive, setDragActive] = useState(false);
 
-    // Auto-set max views to 1 when self-destruct is enabled, restore previous value when disabled
-    useEffect(() => {
-        if (isOneTime) {
-            // Save current max views before setting to 1
-            setPreviousMaxViews(maxViews);
-            setMaxViews('1');
-            setShowCustomViews(false);
-        } else {
-            // Restore previous max views when self-destruct is disabled
-            if (previousMaxViews !== undefined) {
-                setMaxViews(previousMaxViews);
-            }
+    // Shown while typing, so people know their code will be highlighted.
+    const language = useMemo(() => detectLanguage(content), [content]);
+
+    const canRestrict = Boolean(config?.recipients) && isAuthenticated;
+    const onlyPeople = canRestrict && restricted;
+
+    // Invited people are logged in, so they are always counted by account.
+    const countChoices = [
+        ...(onlyPeople ? [] : [['browsers', 'Each person once', 'Reopening is free. No login needed. Someone using a second browser or a private window counts as another person.']]),
+        ...(config?.recipients ? [['accounts', onlyPeople ? 'Each person once' : 'Each person once, login required', 'Reopening is free, on any device. The strictest way to count people, because each one needs a confirmed email.']] : []),
+        ['opens', 'Every open', 'Reopening or reloading counts again, even by the same person.'],
+    ];
+    const counting = countChoices.find(([value]) => value === countBy) ?? countChoices[0];
+    const countsPeople = counting[0] !== 'opens';
+
+    // Protected links never go to the AI service, so the option disappears for them.
+    const canIndexFile = uploadType === 'text' || /\.(pdf|docx|txt|md|csv|json|log)$/i.test(file?.name ?? '');
+    const canSearch = Boolean(config?.documentSearch) && isAuthenticated && !password && !isOneTime && canIndexFile;
+
+    const chooseFile = (chosen) => {
+        if (!chosen) return;
+        if (config && chosen.size > config.maxFileSize) {
+            toast.error(`That file is ${formatFileSize(chosen.size)}. The limit is ${formatFileSize(config.maxFileSize)}.`);
+            return;
         }
-    }, [isOneTime]);
+        setFile(chosen);
+    };
 
     const handleDrag = (e) => {
         e.preventDefault();
@@ -52,34 +90,14 @@ export default function Home() {
         e.stopPropagation();
         setDragActive(false);
 
-        if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-            setFile(e.dataTransfer.files[0]);
-            setUploadType('file');
-        }
+        chooseFile(e.dataTransfer.files?.[0]);
     };
 
     const handleFileChange = (e) => {
-        if (e.target.files && e.target.files[0]) {
-            setFile(e.target.files[0]);
-        }
+        chooseFile(e.target.files?.[0]);
     };
 
-    const calculateExpiryDate = () => {
-        if (expiryPreset === 'custom' && customExpiry) {
-            return new Date(customExpiry).toISOString();
-        }
-
-        const now = new Date();
-        const presets = {
-            '10min': 10 * 60 * 1000,
-            '1hour': 60 * 60 * 1000,
-            '10hour': 10 * 60 * 60 * 1000,
-            'day': 24 * 60 * 60 * 1000,
-            'week': 7 * 24 * 60 * 60 * 1000,
-        };
-
-        return new Date(now.getTime() + (presets[expiryPreset] || presets['10hour'])).toISOString();
-    };
+    const expiry = () => (expiryPreset === 'custom' ? fromLocalInput(customExpiry) : new Date(Date.now() + PRESETS[expiryPreset]).toISOString());
 
     const handleSubmit = async (e) => {
         e.preventDefault();
@@ -102,135 +120,40 @@ export default function Home() {
                 content: uploadType === 'text' ? content : undefined,
                 file: uploadType === 'file' ? file : undefined,
                 password: password || undefined,
-                expiresAt: calculateExpiryDate(),
-                maxViews: maxViews ? parseInt(maxViews) : undefined,
+                expiresAt: expiry(),
+                maxViews: !isOneTime && maxViews ? maxViews : undefined,
+                countBy: counting[0],
                 isOneTime,
                 linkName: linkName || undefined,
+                searchable: canSearch && searchable,
+                restricted: onlyPeople,
+                recipients: onlyPeople ? JSON.stringify(people.map((p) => ({ email: p.email, maxViews: p.maxViews || null, expiresAt: fromLocalInput(p.until) }))) : undefined,
             };
 
             const result = await uploadContent(data);
 
-            // If not logged in, save to local storage for potential claiming later
-            if (!isAuthenticated) {
-                const anonymousLinks = JSON.parse(localStorage.getItem('anonymousLinks') || '[]');
-                if (!anonymousLinks.includes(result.uniqueId)) {
-                    anonymousLinks.push(result.uniqueId);
-                    localStorage.setItem('anonymousLinks', JSON.stringify(anonymousLinks));
-                }
-            }
-
-            toast.success('Content uploaded successfully!');
+            if (result.manageToken) rememberAnonymousLink(result.uniqueId, result.manageToken);
             navigate(`/success/${result.uniqueId}`);
         } catch (error) {
-            console.error('Upload error:', error);
-            toast.error(error.response?.data?.error || 'Failed to upload content');
+            toast.error(errorMessage(error));
         } finally {
             setLoading(false);
         }
     };
 
     return (
-        <div className="min-h-screen flex items-center justify-center p-6 relative z-10">
+        <div className="flex justify-center p-4 sm:p-6">
             <div className="w-full max-w-4xl mx-auto animate-fade-in">
                 {/* Main Card */}
                 <div className="card-main rounded-3xl shadow-2xl overflow-hidden relative">
-                    {/* Header Bar */}
-                    <div className="bg-gradient-to-r from-slate-700/40 to-slate-800/40 px-8 py-5 border-b border-white/10 flex items-center justify-between">
-                        <div className="flex items-center gap-2.5">
-                            <div className="w-10 h-10 rounded-lg overflow-hidden bg-gradient-to-br from-primary-600 to-accent-600 flex items-center justify-center p-1">
-                                <svg viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg" className="w-full h-full">
-                                    <defs>
-                                        <linearGradient id="shieldGradientHome" x1="0%" y1="0%" x2="100%" y2="100%">
-                                            <stop offset="0%" stopColor="#00F2FF" />
-                                            <stop offset="100%" stopColor="#00A3FF" />
-                                        </linearGradient>
-                                        <filter id="neonGlowHome" x="-20%" y="-20%" width="140%" height="140%">
-                                            <feGaussianBlur stdDeviation="3" result="blur" />
-                                            <feComposite in="SourceGraphic" in2="blur" operator="over" />
-                                        </filter>
-                                    </defs>
-                                    <g filter="url(#neonGlowHome)">
-                                        <path d="M48 12 L22 26 L22 45 L32 40 L32 30 L48 21 Z" fill="url(#shieldGradientHome)" />
-                                        <path d="M52 12 L78 26 L78 45 L68 40 L68 30 L52 21 Z" fill="url(#shieldGradientHome)" />
-                                        <path d="M22 55 L22 74 L48 88 L48 78 L32 70 L32 60 Z" fill="url(#shieldGradientHome)" />
-                                        <path d="M78 55 L78 74 L52 88 L52 78 L68 70 L68 60 Z" fill="url(#shieldGradientHome)" />
-                                        <path d="M50 38 L62 50 L50 62 L38 50 Z" fill="url(#shieldGradientHome)" />
-                                    </g>
-                                </svg>
-                            </div>
-                            <span className="text-xl font-bold text-white">LinkVault</span>
-                        </div>
-                        <div className="flex items-center gap-5">
-                            {isAuthenticated ? (
-                                <>
-                                    <button
-                                        onClick={() => navigate('/my-links')}
-                                        className="flex items-center gap-2 px-4 py-2 rounded-lg hover:bg-white/10 transition-colors text-gray-300 text-sm font-medium"
-                                    >
-                                        <FileText className="w-4 h-4" />
-                                        My Links
-                                    </button>
-                                    <button
-                                        onClick={() => navigate('/profile')}
-                                        className="flex items-center gap-2 px-4 py-2 rounded-lg hover:bg-white/10 transition-colors text-gray-300 text-sm font-medium"
-                                    >
-                                        <User className="w-4 h-4" />
-                                        Profile
-                                    </button>
-                                    <div className="flex items-center gap-2.5 text-gray-200 text-sm">
-                                        <User className="w-4 h-4" />
-                                        <span>{user?.email}</span>
-                                    </div>
-                                    <button
-                                        onClick={() => {
-                                            localStorage.removeItem('token');
-                                            window.location.href = '/login';
-                                        }}
-                                        className="px-4 py-2 rounded-lg bg-red-500/20 hover:bg-red-500/30 transition-colors text-red-300 text-sm font-medium"
-                                    >
-                                        Logout
-                                    </button>
-                                </>
-                            ) : (
-                                <>
-                                    <button
-                                        onClick={() => navigate('/login')}
-                                        className="px-4 py-2 rounded-lg hover:bg-white/10 transition-colors text-gray-300 text-sm font-medium"
-                                    >
-                                        Login
-                                    </button>
-                                    <button
-                                        onClick={() => navigate('/register')}
-                                        className="px-4 py-2 rounded-lg bg-blue-500/20 hover:bg-blue-500/30 transition-colors text-blue-300 text-sm font-medium"
-                                    >
-                                        Register
-                                    </button>
-                                </>
-                            )}
-                        </div>
-                    </div>
-
                     {/* Content */}
-                    <div className="px-12 py-10">
+                    <div className="px-5 py-8 sm:px-12 sm:py-10">
                         {/* Title Section */}
                         <div className="mb-8">
-                            <h1 className="text-6xl font-bold text-white mb-2">LinkVault</h1>
-                            <p className="text-gray-300 text-lg mb-5">Upload once. Share securely.</p>
-                            <div className="flex items-center gap-5 text-gray-300">
-                                <div className="flex items-center gap-2">
-                                    <Lock className="w-5 h-5" />
-                                    <span className="text-sm">Secure</span>
-                                </div>
-                                <div className="flex items-center gap-2">
-                                    <Shield className="w-5 h-5" />
-                                    <span className="text-sm">Private</span>
-                                </div>
-                                <div className="flex items-center gap-2">
-                                    <Zap className="w-5 h-5" />
-                                    <span className="text-sm">Fast</span>
-                                </div>
-                            </div>
+                            <h1 className="text-3xl sm:text-5xl font-bold text-white mb-3">Share it, then let it go.</h1>
+                            <p className="text-gray-300 text-lg">Text and files behind links that expire, with optional passwords and view limits.</p>
                         </div>
+
 
                         <form onSubmit={handleSubmit} className="space-y-6">
                             {/* Type Toggle with Gradient */}
@@ -266,14 +189,10 @@ export default function Home() {
                                         value={content}
                                         onChange={(e) => setContent(e.target.value)}
                                         placeholder="Paste your text here..."
-                                        className="w-full h-32 px-5 py-4 input-field rounded-2xl transition-all resize-none text-base font-medium"
+                                        className="w-full h-40 px-5 pt-4 pb-10 input-field rounded-2xl transition-all resize-none text-base font-medium"
                                         required={uploadType === 'text'}
                                     />
-                                    <div className="absolute bottom-4 right-5 text-gray-500 text-sm flex items-center gap-3">
-                                        <span>{content.length} characters</span>
-                                        <Upload className="w-5 h-5 text-gray-400" />
-                                        <FileText className="w-5 h-5 text-gray-400" />
-                                    </div>
+                                    <div className="absolute bottom-4 right-5 text-gray-600 text-sm">{language && `${LANGUAGES[language]} · `}{content.length} characters</div>
                                 </div>
                             ) : (
                                 <div
@@ -296,7 +215,7 @@ export default function Home() {
                                         {file ? (
                                             <p className="text-white font-medium">{file.name}</p>
                                         ) : (
-                                            <p className="text-gray-400">Drop file or click to browse</p>
+                                            <p className="text-gray-300">Drop a file or click to browse{config && ` (up to ${formatFileSize(config.maxFileSize)})`}</p>
                                         )}
                                     </label>
                                 </div>
@@ -305,12 +224,7 @@ export default function Home() {
                             {/* Expiry Time */}
                             <div>
                                 <div className="flex flex-wrap items-center gap-3 mb-4">
-                                    <button
-                                        type="button"
-                                        className="px-6 py-2.5 rounded-full border-2 border-emerald-400/60 text-emerald-300 font-medium text-sm"
-                                    >
-                                        Expiry Time
-                                    </button>
+                                    <span className="text-white font-semibold mr-2">Expires after</span>
                                     {[
                                         { value: '10min', label: '10 mins' },
                                         { value: '1hour', label: '1 hour' },
@@ -335,15 +249,14 @@ export default function Home() {
                                     <input
                                         type="datetime-local"
                                         value={customExpiry}
+                                        min={toLocalInput(new Date())}
+                                        max={toLocalInput(inOneMonth())}
+                                        aria-label="Expiry date, at most one month away"
                                         onChange={(e) => setCustomExpiry(e.target.value)}
                                         className="w-full px-4 py-3 input-field rounded-xl mb-4 text-sm font-medium"
                                         required
                                     />
                                 )}
-                                <div className="flex justify-end gap-3">
-                                    <Upload className="w-5 h-5 text-gray-400" />
-                                    <FileText className="w-5 h-5 text-gray-400" />
-                                </div>
                             </div>
 
                             {/* Divider */}
@@ -351,19 +264,18 @@ export default function Home() {
 
                             {/* Optional Settings */}
                             <div>
-                                <h3 className="text-white font-semibold mb-4 flex items-center justify-between text-base">
-                                    Optional Settings
-                                    <ChevronDown className="w-5 h-5 text-gray-400 rotate-[-90deg]" />
-                                </h3>
+                                <h2 className="text-white font-semibold mb-4">Optional settings</h2>
                                 <div className="space-y-4">
-                                    <div className="grid grid-cols-2 gap-4">
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                                         <div className="relative">
                                             <Lock className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-500" />
                                             <input
                                                 type="password"
                                                 value={password}
                                                 onChange={(e) => setPassword(e.target.value)}
-                                                placeholder="Password Protection (Optional)"
+                                                placeholder="Password"
+                                                aria-label="Password"
+                                                autoComplete="new-password"
                                                 className="w-full pl-11 pr-4 py-3 input-field rounded-xl text-sm font-medium"
                                             />
                                         </div>
@@ -373,17 +285,31 @@ export default function Home() {
                                                 type="text"
                                                 value={linkName}
                                                 onChange={(e) => setLinkName(e.target.value)}
-                                                placeholder="Link Name (Optional)"
+                                                placeholder="Link name"
+                                                aria-label="Link name"
                                                 className="w-full pl-11 pr-4 py-3 input-field rounded-xl text-sm font-medium"
                                             />
                                         </div>
                                     </div>
-                                    <div className="relative">
+                                    <fieldset className={`p-4 bg-slate-700/30 rounded-xl ${isOneTime ? 'hidden' : ''}`}>
+                                        <legend className="sr-only">What counts as a view</legend>
+                                        <p className="text-gray-200 text-sm font-medium mb-3" aria-hidden="true">What counts as a view</p>
+                                        <div className="flex flex-wrap gap-2">
+                                            {countChoices.map(([value, label]) => (
+                                                <label key={value} className={`px-4 py-2 rounded-full text-sm font-medium cursor-pointer has-focus-visible:ring-2 has-focus-visible:ring-primary-400 ${counting[0] === value ? 'pill-button-active' : 'pill-button'}`}>
+                                                    <input type="radio" name="countBy" value={value} checked={counting[0] === value} onChange={() => setCountBy(value)} className="sr-only" />{label}
+                                                </label>
+                                            ))}
+                                        </div>
+                                        <p className="text-gray-400 text-xs mt-3">{counting[2]}</p>
+                                    </fieldset>
+                                    <div className={`relative ${isOneTime ? 'hidden' : ''}`}>
                                         <select
-                                            value={showCustomViews ? 'custom' : (maxViews || 'placeholder')}
+                                            aria-label={countsPeople ? 'Maximum people' : 'Maximum views'}
+                                            value={showCustomViews ? 'custom' : (maxViews || 'unlimited')}
                                             onChange={(e) => {
                                                 const value = e.target.value;
-                                                if (value === 'unlimited' || value === 'placeholder') {
+                                                if (value === 'unlimited') {
                                                     setMaxViews('');
                                                     setShowCustomViews(false);
                                                 } else if (value === 'custom') {
@@ -395,39 +321,37 @@ export default function Home() {
                                             }}
                                             className="w-full px-4 py-3 dropdown-field rounded-xl text-sm font-medium pr-10"
                                         >
-                                            <option value="placeholder" disabled>Maximum Views (Optional)</option>
-                                            <option value="1">1 view</option>
-                                            <option value="5">5 views</option>
-                                            <option value="10">10 views</option>
+                                            <option value="unlimited">{countsPeople ? 'Unlimited people' : 'Unlimited views'}</option>
+                                            <option value="1">{countsPeople ? '1 person' : '1 view'}</option>
+                                            <option value="5">{countsPeople ? '5 people' : '5 views'}</option>
+                                            <option value="10">{countsPeople ? '10 people' : '10 views'}</option>
                                             <option value="custom">Custom...</option>
-                                            <option value="unlimited">Unlimited</option>
                                         </select>
                                         <ChevronDown className="absolute right-4 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-500 pointer-events-none" />
                                     </div>
-                                    {showCustomViews && (
+                                    {showCustomViews && !isOneTime && (
                                         <input
                                             type="number"
                                             value={maxViews}
                                             onChange={(e) => setMaxViews(e.target.value)}
-                                            placeholder="Enter custom max views"
+                                            placeholder={countsPeople ? 'Maximum number of people' : 'Maximum number of views'}
+                                            aria-label={countsPeople ? 'Maximum number of people' : 'Maximum number of views'}
+                                            required
                                             className="w-full px-4 py-3 input-field rounded-xl text-sm font-medium"
                                             min="1"
                                         />
                                     )}
-                                    <div className="flex items-center justify-between p-4 bg-slate-700/30 rounded-xl">
-                                        <span className="text-gray-200 text-sm font-medium">Self-destruct after first view</span>
-                                        <button
-                                            type="button"
-                                            onClick={() => setIsOneTime(!isOneTime)}
-                                            className={`relative w-16 h-8 rounded-full transition-all ${isOneTime ? 'toggle-switch-active' : 'toggle-switch-inactive'
-                                                }`}
-                                        >
-                                            <div
-                                                className={`absolute top-1 left-1 w-6 h-6 bg-white rounded-full transition-transform shadow-lg ${isOneTime ? 'translate-x-8' : ''
-                                                    }`}
-                                            />
-                                        </button>
-                                    </div>
+                                    {canRestrict && <Toggle label="Only specific people" hint="Choose who can open it by email, with optional limits for each person." checked={restricted} onChange={setRestricted} />}
+                                    {onlyPeople && <RecipientList people={people} onChange={setPeople} maxDate={expiryPreset === 'custom' && customExpiry ? customExpiry : null} />}
+                                    <Toggle label="Erase after the first view" hint={onlyPeople ? 'The first person to open it is the only one who sees it. For one view each, set Views to 1 instead.' : undefined} checked={isOneTime} onChange={setIsOneTime} />
+                                    {canSearch && (
+                                        <Toggle
+                                            label="Let me ask questions about this"
+                                            hint="Its text is sent to Google Gemini. Only you can search it, and it is erased with the link."
+                                            checked={searchable}
+                                            onChange={setSearchable}
+                                        />
+                                    )}
                                 </div>
                             </div>
 
@@ -440,10 +364,10 @@ export default function Home() {
                                 {loading ? (
                                     <span className="flex items-center justify-center gap-2">
                                         <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                                        Generating...
+                                        Creating…
                                     </span>
                                 ) : (
-                                    'Generate Secure Link'
+                                    'Create link'
                                 )}
                             </button>
                         </form>

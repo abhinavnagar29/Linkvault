@@ -1,7 +1,16 @@
 import { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { useAuth } from '../contexts/AuthContext';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import GoogleButton from '../components/GoogleButton';
+import { useAuth } from '../hooks/useAuth';
 import { LogIn, Mail, Lock, Home, Sparkles } from 'lucide-react';
+
+const GOOGLE_ERRORS = {
+    google_expired: 'That sign-in took too long or was opened in another browser. Please try again.',
+    google_cancelled: 'Google sign-in was cancelled.',
+    google_unverified: 'Google has not confirmed the email on that account.',
+    google_mismatch: 'This email is already connected to a different Google account.',
+    use_password: 'An account with this email already exists. Log in with your password.',
+};
 
 export default function Login() {
     const [email, setEmail] = useState('');
@@ -9,16 +18,16 @@ export default function Login() {
     const [loading, setLoading] = useState(false);
     const { login } = useAuth();
     const navigate = useNavigate();
+    const from = useLocation().state?.from || '/';
+    const [params] = useSearchParams();
+    const problem = params.get('error');
 
     const handleSubmit = async (e) => {
         e.preventDefault();
         setLoading(true);
-        const result = await login(email, password);
+        const ok = await login(email, password);
         setLoading(false);
-
-        if (result.success) {
-            navigate('/');
-        }
+        if (ok) navigate(from);
     };
 
     return (
@@ -43,6 +52,7 @@ export default function Login() {
                             </p>
                         </div>
 
+                        {problem && <p role="alert" className="mb-5 p-4 bg-red-500/10 border border-red-500/30 rounded-xl text-red-300 text-sm">{GOOGLE_ERRORS[problem] ?? 'Google sign-in did not work. Please try again.'}</p>}
                         <form onSubmit={handleSubmit} className="space-y-5">
                             <div>
                                 <label className="block text-sm font-semibold text-gray-300 mb-2">
@@ -74,7 +84,7 @@ export default function Login() {
                                         className="w-full pl-11 pr-4 py-3.5 glass rounded-xl text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-primary-500 transition-all border border-white/5 focus:border-primary-500/50"
                                         placeholder="••••••••"
                                         required
-                                        minLength={6}
+                                        autoComplete="current-password"
                                     />
                                 </div>
                             </div>
@@ -103,11 +113,12 @@ export default function Login() {
                                 )}
                             </button>
                         </form>
+                        <GoogleButton returnTo={from} />
 
                         <div className="mt-8 text-center space-y-4">
                             <p className="text-gray-400">
-                                Don't have an account?{' '}
-                                <Link to="/register" className="text-primary-400 hover:text-primary-300 font-semibold transition-colors">
+                                Don&apos;t have an account?{' '}
+                                <Link to="/register" state={{ from }} className="text-primary-400 hover:text-primary-300 font-semibold transition-colors">
                                     Register
                                 </Link>
                             </p>
