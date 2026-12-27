@@ -20,6 +20,6 @@ export function verify(audience, token) {
     }
 }
 
-// Used only by the local-disk storage driver.
+// A download link: names one file and expires.
 export const signFile = (key, name, seconds) => sign('file', { key, name }, seconds);
 export const readFileToken = (token) => verify('file', token);

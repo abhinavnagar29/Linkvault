@@ -1,113 +1,78 @@
-# Deploying LinkVault
+# Deployment
 
-Deploy the backend first, then the frontend. The old frontend stops working once the new backend is live, so do both in one sitting.
+The live version uses Neon for the database, Render for the backend and Vercel for the frontend. Pushing to `main` deploys both.
 
-## Before upgrading the existing deployment
+## Database
 
-- **Back up the database.** The first start changes the tables in place and erases the text of links that were already deleted. Rolling back to v1 needs the backup.
-- Everyone has to log in again.
-- Anonymous links made before the upgrade still open, but can no longer be deleted or claimed by anyone, because nothing proves who made them. They expire as usual.
+Create a PostgreSQL database on [Neon](https://neon.tech) and copy the connection string. Neon includes pgvector, which document search needs. Tables are created on the first start.
 
-## Put the code on GitHub
+## Backend (Render)
 
-Render and Vercel deploy from GitHub. Clone your existing LinkVault repository into a new folder, work on a branch, and replace its files with these. The old version stays in the history.
-
-```powershell
-git clone https://github.com/YOUR-NAME/YOUR-REPO.git linkvault-repo
-cd linkvault-repo
-git checkout -b v2
-git rm -r -q .
-robocopy "PATH\TO\linkvault-v2" . /E /XD node_modules dist .data .uploads .git /XF .env
-git add -A
-git status
-```
-
-`robocopy` reports success with exit codes 0 to 7. Check that `git status` lists no `.env`, then:
-
-```powershell
-git commit -m "LinkVault v2"
-git push -u origin v2
-```
-
-GitHub runs the tests. Merge `v2` into `main` only when you are ready to go live, because Render and Vercel deploy `main` automatically. **If a `.env` was ever committed in the old repository, replace those keys**, since history keeps them.
-
-## 1. Database
-
-Any Postgres 14 or newer works. Document search also needs the `vector` extension, which [Neon](https://neon.tech) and Supabase include. Without it the app still runs and hides that feature.
-
-Render's own free Postgres is deleted soon after 30 days, so use another provider for anything you want to keep.
-
-## 2. Backend on Render
-
-**Existing service:** check the root directory is `backend`, then set:
+Create a Blueprint from the repository. `render.yaml` has the settings, and Render asks for the variables. To set it up by hand, use:
 
 | Setting | Value |
 |---|---|
+| Root directory | `backend` |
 | Build command | `npm ci --omit=dev` |
 | Start command | `npm start` |
 | Health check path | `/health` |
 
-**New service:** choose New > Blueprint and pick this repository. `render.yaml` fills these in.
+Variables needed in production:
 
-Environment variables:
+| Variable | Value |
+|---|---|
+| `NODE_ENV` | `production` |
+| `DATABASE_URL` | From Neon |
+| `JWT_SECRET` | At least 32 random characters |
+| `FRONTEND_URL` | The Vercel address, for example `https://linkvault-alpha.vercel.app` |
+| `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | From the Cloudinary dashboard |
 
-| Name | Required | Value |
-|---|---|---|
-| `NODE_ENV` | yes | `production` |
-| `DATABASE_URL` | yes | Connection string from your provider |
-| `JWT_SECRET` | yes | 32 or more random characters. The server refuses to start with less. |
-| `FRONTEND_URL` | yes | `https://linkvault-alpha.vercel.app`. Separate several with commas. |
-| `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | for files | From the Cloudinary dashboard |
-| `DATABASE_SSL` | sometimes | `no-verify` if the log reports a self-signed certificate, as Render Postgres does |
-| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | see below | Turns on Google sign-in |
-| `GEMINI_API_KEY` | no | Turns on document search |
-| `BREVO_API_KEY`, `MAIL_FROM` | no | Turns on password reset, email confirmation and email changes. `MAIL_FROM` must be a sender verified in Brevo. |
+The server refuses to start if `DATABASE_URL`, `JWT_SECRET` or `FRONTEND_URL` is missing, or if the secret is too short. The log says which.
 
-Sharing with specific people needs Google sign-in, Brevo or both, because it depends on confirmed emails. With neither, the option is hidden.
+The optional ones are listed in [SETUP.md](SETUP.md#environment-variables).
 
 ### Google sign-in
 
-1. In [Google Cloud Console](https://console.cloud.google.com/auth/clients), create a project, fill in the consent screen as **External**, and create an OAuth client of type **Web application**.
-2. Add this authorised redirect URI, using the site address and not the Render one:
-   `https://linkvault-alpha.vercel.app/api/auth/google/callback`
-   For local use, also add `http://localhost:5173/api/auth/google/callback`.
-3. Copy the client ID and secret into Render.
-4. Publish the app from the consent screen. While it is in testing, only listed test users can sign in. The basic `openid email` scopes need no review.
+Add the production redirect URI to the OAuth client. It uses the site address, not the Render one:
 
-If `FRONTEND_URL` lists several addresses, Google sign-in uses the first.
+```
+https://linkvault-alpha.vercel.app/api/auth/google/callback
+```
 
-Open `https://YOUR-SERVICE.onrender.com/health/ready`. It lists which features are on.
+Publish the app in Google Cloud, otherwise only listed test users can sign in.
 
-## 3. Frontend on Vercel
+### Email
 
-1. Set the root directory to `frontend`. Vercel detects Vite. No environment variables are needed.
-2. If your Render address is not `linkvault-backend-dlzj.onrender.com`, change it in `frontend/vercel.json`.
-3. Deploy.
+`MAIL_FROM` must be a sender confirmed in Brevo. Brevo can block API calls from unknown IP addresses, so add Render's outbound addresses under Authorized IPs.
 
-Preview deployments can load pages but not log in or upload, because the backend accepts writes only from `FRONTEND_URL`.
+Sharing with specific people needs Google sign-in or email to be set up, since it relies on confirmed addresses.
 
-## 4. Check it
+## Frontend (Vercel)
 
-- [ ] Open `https://linkvault-alpha.vercel.app/api/config`. It must show JSON. If it shows "Just a moment", Render's bot protection is stopping Vercel, and the site cannot work through this proxy until that is solved.
-- [ ] Register, reload the page, and you are still logged in
-- [ ] Share a one-time text link and open it in a private window. Reloading says it is gone.
-- [ ] Paste some code and open the link. It is coloured, and the Syntax button turns that off.
-- [ ] Upload a file close to 10 MB, then download it. If it fails with 413, Vercel limits uploads through its proxy: set `MAX_FILE_SIZE` on Render to a lower number of bytes, such as `4000000`, and the site shows the new limit.
-- [ ] After 20 idle minutes, open the site. It says the server is waking up and then works.
-- [ ] Delete a file link. The file leaves Cloudinary 10 to 20 minutes later, while the server is awake.
-- [ ] Sign in with Google, share a link with a second address of yours, and open it from that account
-- [ ] Share a link for 1 person, open it twice in one browser, then in a private window, which must be refused
-- [ ] The downloaded file keeps its original name
-- [ ] In Cloudinary, the file's delivery type is `authenticated`
-- [ ] If Gemini is on: make a PDF searchable and ask about it
+1. Import the repository and set the root directory to `frontend`.
+2. In `frontend/vercel.json`, change the `/api` destination to your Render address.
+3. Deploy. There are no environment variables.
 
-## If something is wrong
+Preview deployments can load pages but can't log in or upload, because the backend only accepts writes from `FRONTEND_URL`.
 
-| What you see | Cause |
+## After deploying
+
+`/api/config` on the live site shows which features are on. Then check:
+
+- [ ] Register, reload, still logged in
+- [ ] A one-time link opens once
+- [ ] A file uploads, and downloads with its original name
+- [ ] Google sign-in works
+- [ ] "Forgot password" sends an email
+- [ ] A deleted file is gone from Cloudinary after about 20 minutes
+
+## Troubleshooting
+
+| Problem | Likely cause |
 |---|---|
-| Render log: `Invalid configuration` | It lists the missing variables |
-| `Request blocked: it did not come from the LinkVault site` | `FRONTEND_URL` is not exactly the address in the browser |
-| Pages load, but nothing else works | The Render address in `frontend/vercel.json` is wrong |
-| `redirect_uri_mismatch` from Google | The redirect URI is not exactly the one above |
-| "Only specific people" is missing | Set up Google sign-in or Brevo |
-| File sharing is not available | A Cloudinary variable is missing |
+| `Invalid configuration` in the Render log | A required variable is missing |
+| Certificate error in the log | Set `DATABASE_SSL=no-verify` if the provider uses a self-signed certificate |
+| Pages load but every request fails | Wrong backend address in `frontend/vercel.json` |
+| "Request blocked" when saving anything | `FRONTEND_URL` doesn't match the site address |
+| Emails don't arrive | Look for `Email failed` in the log, then check the sender and Authorized IPs in Brevo |
+| Files disappear late | Cleanup only runs while the free server is awake |
