@@ -50,6 +50,36 @@ Google, Gemini and Brevo are optional. Without their keys, sign-in with Google, 
 
 [ARCHITECTURE.md](ARCHITECTURE.md) follows a link through the code and shows how the view limit lets in exactly 9 of 10 people who arrive together.
 
+## How it does it
+
+### 9 places, 10 people, same moment
+
+Every open runs in one transaction that locks the link's row first:
+
+```sql
+SELECT * FROM links WHERE id = $1 AND deleted_at IS NULL AND expires_at > now() FOR UPDATE;
+INSERT INTO link_viewers (link_id, viewer) VALUES ($1, $2) ON CONFLICT DO NOTHING;
+UPDATE links SET view_count = view_count + 1, viewer_count = viewer_count + $2 WHERE id = $1;
+```
+
+PostgreSQL hands the lock to one request at a time, and each one sees the count the previous one left. The tenth person finds 9 of 9 and the transaction rolls back. The primary key on `link_viewers` makes a person with four tabs open count once, and someone who already has a place can come back.
+
+### Links that survive chat previews
+
+WhatsApp and Slack open every link to build a preview, which would burn a one-time link before anyone read it. Here `GET` only describes the link. The content comes from a separate `POST`, and that is the only call that uses a view.
+
+### Files with no public address
+
+Files are stored in Cloudinary as private objects. Opening a link gives a signed download address that works for 5 minutes, and the API sends the file under its original name. A cleanup job erases expired files and retries any deletion that fails.
+
+### Logins that end when you say so
+
+The login cookie is a signed token holding only a session ID. The signature rejects forgeries without touching the database, and the session row makes logout, password changes and "log out other devices" take effect on the next request. The cookie is HttpOnly, and writes also need the right `Origin` and a custom header, which stops other sites from acting for a logged-in user.
+
+### Answers that come from your documents
+
+A background worker splits a document into passages, embeds them with Gemini and stores them next to the link. A question runs a vector search for meaning and a full-text search for exact names and codes, then merges both rankings. The query only ever looks at documents the user owns, and an answer that cites no passage is shown as "not found". The job queue is PostgreSQL too, using `FOR UPDATE SKIP LOCKED`.
+
 ## Tech stack
 
 | Layer | Used |
