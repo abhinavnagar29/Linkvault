@@ -75,7 +75,7 @@ npm run dev
 
 Open http://localhost:5173.
 
-[SETUP.md](SETUP.md) covers environment variables, using a real PostgreSQL server and common problems. [DEPLOY.md](DEPLOY.md) covers Render and Vercel.
+Environment variables are listed in `backend/.env.example`. Password reset and confirmation emails are printed in the backend terminal when Brevo is not configured.
 
 ## Tests
 

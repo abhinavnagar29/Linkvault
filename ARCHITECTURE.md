@@ -1,6 +1,6 @@
 # Architecture
 
-Sections 1 to 3 follow a link from upload to deletion, which is the core of the app. The rest (view limits, sharing by email, sessions, document search) is built on the same `links` table. To run the project, see [SETUP.md](SETUP.md).
+Sections 1 to 3 follow a link from upload to deletion, which is the core of the app. The rest (view limits, sharing by email, sessions, document search) is built on the same `links` table.
 
 ## The pieces
 
