@@ -60,6 +60,7 @@ export async function userForGoogle(profile) {
                 ON CONFLICT DO NOTHING RETURNING id`, [profile.email, profile.sub, profile.trusted]);
             return created ?? null; // null: another tab created it a moment ago
         }
+        if (user.google_sub === profile.sub) return { id: user.id }; // another tab connected it since the first lookup
         if (!profile.trusted) throw new GoogleError('use_password');
         if (user.email_verified_at) {
             if (user.google_sub) throw new GoogleError('google_mismatch');

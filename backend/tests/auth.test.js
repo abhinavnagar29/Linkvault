@@ -222,6 +222,33 @@ describe('Google sign-in', () => {
         assert.equal(new Set(users.map((u) => u.id)).size, 1);
     });
 
+    // The race above rarely hits the narrow gap, so this puts the other tab exactly inside it: after this
+    // tab found no linked account, and before it looks for the email.
+    for (const [name, trusted, existing] of [['a new account', true], ['a new account on an address Google does not control', false], ['an existing account', true, true]]) {
+        it(`signs in to ${name} that another tab connected a moment ago`, async (t) => {
+            const { userForGoogle } = await import('../services/google.js');
+            const profile = { sub: `gap-${name}`, email: existing ? (await newUser(app)).email : `gap-${trusted}@gmail.com`, emailVerified: true, trusted };
+            const connect = pool.connect.bind(pool);
+            const mocked = t.mock.method(pool, 'connect', async () => {
+                const client = await connect();
+                const query = client.query;
+                client.query = async (...args) => {
+                    const result = await query.apply(client, args);
+                    if (!/WHERE google_sub/.test(args[0])) return result;
+                    client.query = query;
+                    await client.query(`INSERT INTO users (email, google_sub, email_verified_at) VALUES ($1, $2, CASE WHEN $3 THEN now() END)
+                        ON CONFLICT (email) DO UPDATE SET google_sub = excluded.google_sub`, [profile.email, profile.sub, trusted]);
+                    return result;
+                };
+                return client;
+            });
+            const user = await userForGoogle(profile);
+            mocked.mock.restore();
+            const { rows } = await pool.query('SELECT id FROM users WHERE google_sub = $1', [profile.sub]);
+            assert.deepEqual(rows, [{ id: user.id }]);
+        });
+    }
+
     it('returns only to pages on this site', async () => {
         const { safePath } = await import('../routes/auth.js');
         for (const bad of ['https://evil.com', '//evil.com', '/\\evil.com', '/\t/evil.com', 'javascript:alert(1)', undefined, ['/a']]) assert.equal(safePath(bad), '/', String(bad));
