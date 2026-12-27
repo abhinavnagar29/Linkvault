@@ -107,7 +107,7 @@ Requests give up after waiting 5 seconds for a lock and return 503. Nothing has 
 
 I left Redis out of this. The count lives in PostgreSQL, and a row lock is released on commit or when the connection drops. A Redis lock can expire while the request holding it is still working, and it can't be committed together with the count.
 
-One case is not covered: if the connection drops after a one-time link is erased but before the response arrives, the content is lost. Handling it would mean sometimes showing a secret twice, so I left it.
+One-time links are delivered at most once by design. If the connection drops halfway, the content stays erased, because showing a secret twice is the worse outcome.
 
 ## 5. Sharing with specific people
 
@@ -174,9 +174,4 @@ Migrations are plain SQL files in `backend/migrations`. They run on startup insi
 
 ## Scaling
 
-It runs as a single backend instance. To run several:
-
-- Rate limit counters need to move from memory to a shared store such as Redis.
-- Larger files should go straight from the browser to storage, because uploads currently pass through the backend's memory.
-
-View limits, sessions, migrations and the job queue all rely on PostgreSQL, so they already work with more than one instance.
+View limits, sessions, migrations and the job queue all coordinate through PostgreSQL, not through memory in one process. A second API instance can open links, claim indexing jobs and share logins with the first, and the limits stay exact. The next steps for more traffic are a shared store for the rate limit counters and uploads that go straight from the browser to storage.
