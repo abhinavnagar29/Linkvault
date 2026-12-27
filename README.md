@@ -1,36 +1,30 @@
 # LinkVault
 
-LinkVault is a web app for sharing text and files through links that expire. You paste something or pick a file, choose how long it should live, and send the link. After that it is gone.
+Share text and files through links that expire.
 
-**Live:** https://linkvault-alpha.vercel.app
-The API runs on Render's free tier and sleeps when idle, so the first load can take up to a minute.
+**Live:** https://linkvault-alpha.vercel.app (the backend is on Render's free tier, so the first request after a quiet spell can take up to a minute)
+
+If you send someone a password on WhatsApp, it is still in the chat next year. With LinkVault you paste the password, get a link and send that. The link can stop working after 10 minutes, after one view, or after 9 people have opened it, and forwarding it doesn't bring it back.
+
+## What happens to a link
+
+1. You paste text or pick a file (10 MB at most) and choose when it expires. You can also add a password, a view limit or one-time view.
+2. The backend stores text in PostgreSQL and files in Cloudinary, and gives you a link like `/view/V1StGXR8_Z` with a QR code.
+3. Whoever has the link opens it. The backend checks expiry, views left and the password before it sends anything.
+4. At the end date, or when you delete it, the text or file is erased. One-time text is erased in the same transaction that reads it.
+
+You can do all of this without an account.
 
 ## Features
 
-- Share text, code or files up to 10 MB
-- Expiry of up to one month, 10 minutes by default
-- Password-protected links and one-time links
-- View limits, counted per open or per person
-- Share with specific people by email, each with their own view limit and end date
-- Syntax highlighting with language detection
-- QR code for every link
-- Email and password login, or Google sign-in
-- "My links" page to search, filter, manage and delete links
-- Ask questions about your own documents and get answers with sources (optional, uses Gemini)
-
-You don't need an account to create a basic link. Managing links from any device, sharing by email and asking questions do need one.
-
-## Tech stack
-
-| Layer | Used |
-|---|---|
-| Frontend | React 19, Vite, Tailwind CSS 4, Axios |
-| Backend | Node.js, Express 4 |
-| Database | PostgreSQL with pgvector |
-| File storage | Cloudinary (local disk in development) |
-| Auth | Cookie sessions, bcrypt, Google OAuth |
-| Email | Brevo |
-| Hosting | Vercel, Render, Neon |
+- Expiry of 10 minutes, 1 hour, 1 day, 1 week, or any date within a month
+- Link passwords and one-time links
+- View limits that count every open, or each person once
+- Links that only certain email addresses can open, each with its own view limit and end date
+- Code is detected and highlighted (21 languages)
+- Email login and Google sign-in
+- "My links" page to search, filter, change access and delete
+- Ask questions about your own PDFs, Word files and text, using Gemini
 
 ## Architecture
 
@@ -43,9 +37,21 @@ flowchart LR
   R --> G["Google, Gemini, Brevo"]
 ```
 
-Vercel serves the React app and forwards `/api` to the backend, so the browser only ever talks to one domain. That keeps the login cookie first-party and means the API needs no CORS setup.
+Google, Gemini and Brevo are optional. Without their keys, sign-in with Google, document questions and emails are switched off and hidden.
 
-The part that took the most care is the view limit. If a link allows 9 people and 10 open it at the same moment, exactly 9 should get in. [ARCHITECTURE.md](ARCHITECTURE.md) explains how that works, along with the schema, sessions, file handling and document search.
+The view limit needs the most care: when 10 people open a 9-person link at the same moment, exactly 9 have to get in. [ARCHITECTURE.md](ARCHITECTURE.md) shows how that is done and follows a link through the rest of the code.
+
+## Tech stack
+
+| Layer | Used |
+|---|---|
+| Frontend | React 19, Vite, Tailwind CSS 4, Axios |
+| Backend | Node.js, Express 4 |
+| Database | PostgreSQL with pgvector |
+| File storage | Cloudinary (local disk in development) |
+| Auth | Cookie sessions, bcrypt, Google OAuth |
+| Email | Brevo |
+| Hosting | Vercel, Render, Neon |
 
 ## Running locally
 
@@ -78,7 +84,7 @@ cd backend && npm test
 cd frontend && npm test
 ```
 
-Backend tests run against the embedded database. CI runs the same tests on a real PostgreSQL server, which matters for the concurrency tests because the embedded one has a single connection.
+`npm test` uses the embedded database, which has a single connection, so requests never really overlap. CI runs the same tests on PostgreSQL 17, where they do.
 
 ## API
 

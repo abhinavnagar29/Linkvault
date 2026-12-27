@@ -20,8 +20,15 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 24, cache: npm, cache-dependency-path: backend/package-lock.json }
       - run: npm ci
-      - run: npm run test:postgres
+      - run: npm run test:postgres | tee test.log
+        shell: bash
         env: { TEST_DATABASE_URL: 'postgresql://postgres:postgres@localhost:5432/postgres' }
+      - name: Show failing tests
+        if: failure()
+        run: |
+          test -f test.log || exit 0
+          details=$(sed -n '/failing tests:/,$p' test.log | head -60)
+          echo "::error::${details//$'\n'/%0A}"
       - run: npm audit --omit=dev --audit-level=high
   frontend:
     runs-on: ubuntu-latest

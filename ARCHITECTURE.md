@@ -1,18 +1,49 @@
 # Architecture
 
-This covers how LinkVault works inside and why some parts are built the way they are. For running it, see [SETUP.md](SETUP.md).
+Sections 1 to 3 follow a link from upload to deletion, which is the core of the app. The rest (view limits, sharing by email, sessions, document search) is built on the same `links` table. To run the project, see [SETUP.md](SETUP.md).
 
-## Request path
+## The pieces
 
-The browser loads the React app from Vercel. Calls to `/api` go to Vercel too, which forwards them to Express on Render. Express talks to PostgreSQL (Neon) and Cloudinary, and to Google, Gemini and Brevo when those are configured.
+| Piece | Job |
+|---|---|
+| React app (Vercel) | Upload form, link page, "My links", account pages |
+| Express API (Render) | Every rule: validation, access checks, counting, login |
+| PostgreSQL (Neon) | Users, links, shared text, sessions |
+| Cloudinary | Uploaded files |
+| Cleanup job | Erases what has expired. Runs inside the API process |
 
-File downloads also go through Express. Cloudinary can hand out signed URLs directly, but those lose the original file name, so the API fetches the file and sends it with the right one. The cost is bandwidth on the backend.
+The browser never calls Render directly. `frontend/vercel.json` forwards `/api` there, so the login cookie belongs to the site's own domain and there is no CORS to configure.
 
-## Opening a link
+The upload form checks file size and dates before sending, but only to save the user a wait. `middleware/validate.js` checks everything again.
+
+## 1. Creating a link
+
+```mermaid
+sequenceDiagram
+  participant B as Browser
+  participant A as API
+  participant C as Cloudinary
+  participant D as PostgreSQL
+  B->>A: POST /upload
+  A->>A: Validate, create ID, hash password
+  opt It is a file
+    A->>C: Upload privately
+  end
+  A->>D: Insert link
+  A-->>B: Link ID
+```
+
+Text is stored in the `links` table itself. Files go to Cloudinary, and the table keeps only the name, size and storage key. If the insert fails after a file was uploaded, the file is removed again.
+
+The ID is 10 random characters from nanoid's 64-character alphabet, about 10^18 combinations, so links can't be found by guessing. Link passwords are hashed with bcrypt.
+
+A link made without an account belongs to nobody, so the API also returns a random management token. The browser keeps it and the database stores only its hash. You need it to delete the link later or to move it into an account after logging in. Otherwise anyone who received the link could delete it.
+
+## 2. Opening a link
 
 There are two calls:
 
-1. `GET /content/:id` returns what the page needs to draw itself: type, name, whether a password is required. It does not count.
+1. `GET /content/:id` returns what the page needs to draw itself, such as the type and whether a password is required. It does not count as a view.
 2. `POST /content/:id/open` checks everything, counts the view and returns the content.
 
 They are separate because WhatsApp, Slack and similar apps fetch every link they see to build a preview. If `GET` counted views, a one-time link would be used up before the receiver tapped it.
@@ -29,11 +60,21 @@ The checks run in this order:
 | Views left | 410 |
 | Password | 401 |
 
-Someone who isn't invited is turned away before the password step and can't see who else is on the list. The owner can always open their own link, and it isn't counted.
+The owner can always open their own link, and it isn't counted.
 
-## View limits
+Text comes back in the response. For a file, the response has a download address that works for 5 minutes. The API fetches the file from Cloudinary and passes it on. Signed Cloudinary URLs would save that trip, but downloads through them arrived as `file.pdf` instead of `report.pdf`. Files are always sent as downloads and never displayed on the LinkVault domain, so an uploaded HTML file can't run scripts there.
 
-The limit can count three things:
+## 3. Expiring and deleting
+
+Expiry is checked every time a link is opened, so a link stops working at its exact end time whether or not any job has run.
+
+Cleaning up is separate. When a link is deleted, its text, recipients and viewer records are erased at once. Expired links get the same treatment from the cleanup job, which runs every 10 minutes. Stored files are removed at least 10 minutes after that, so a download that is already allowed can finish. If Cloudinary fails, the key is kept and the next run tries again.
+
+The row itself stays, without the content, so an old link can say it has expired instead of that it never existed.
+
+## 4. View limits
+
+When creating a link you choose what the limit counts:
 
 | Option | Counts | Same person means |
 |---|---|---|
@@ -43,11 +84,17 @@ The limit can count three things:
 
 ### Handling simultaneous opens
 
-The simple version is to read the count, compare it and add one. With two requests at once, both can read 8, both decide there is room, and a link for 9 people lets in 10.
+Reading the count, comparing it and then adding one is not enough. Two requests can both read 8, both see room, and a link for 9 people lets in 10.
 
-`claimView` in [services/access.js](backend/services/access.js) does all of it in one transaction:
+So `claimView` in [services/access.js](backend/services/access.js) does everything in one transaction that starts with:
 
-1. `SELECT ... FOR UPDATE` locks the link row. Other requests for the same link wait here.
+```sql
+SELECT * FROM links
+WHERE id = $1 AND deleted_at IS NULL AND expires_at > now()
+FOR UPDATE
+```
+
+1. `FOR UPDATE` locks the link row. Other requests for the same link wait here.
 2. Expiry, identity, the person's own limit and the link limit are checked on the locked row.
 3. For per-person counting, a row goes into `link_viewers`. Its primary key is `(link_id, viewer)`, so the same person opening two tabs is counted once.
 4. Counters are updated and the transaction commits. The next request gets the lock, sees the new count and decides on that.
@@ -58,15 +105,36 @@ One-time links use the same path. The first request marks the link as deleted an
 
 Requests give up after waiting 5 seconds for a lock and return 503. Nothing has been counted at that point, so retrying is safe.
 
-**Why not a Redis lock?** The data being protected is in PostgreSQL, and a row lock is released on commit or when the connection drops. A Redis lock can expire while the work is still running, and it can't commit together with the count. It would be one more service to run for a weaker guarantee.
+I left Redis out of this. The count lives in PostgreSQL, and a row lock is released on commit or when the connection drops. A Redis lock can expire while the request holding it is still working, and it can't be committed together with the count.
 
-**What can still go wrong:** if the connection drops after a one-time link is erased but before the response arrives, the content is lost. The alternative is sometimes showing a secret twice, which is worse for this kind of app.
+One case is not covered: if the connection drops after a one-time link is erased but before the response arrives, the content is lost. Handling it would mean sometimes showing a secret twice, so I left it.
 
-## Sharing with specific people
+## 5. Sharing with specific people
 
 A restricted link has a list of emails in `link_recipients`. To open it, a person has to be logged in with a listed email, and that email must be confirmed through Google or a link sent to it. Without the confirmation step, anyone could register with a friend's address and read what was meant for them.
 
 `restricted` is its own column, not "has any recipients". Otherwise removing the last person would quietly make the link public.
+
+Someone who isn't invited is turned away before the password step and can't see who else is on the list.
+
+## 6. Accounts and sessions
+
+A link made while logged in has a `user_id`. "My links", sharing by email and document search all need one. People sign up with an email and password, or with Google.
+
+Login sets an HttpOnly cookie holding a signed JWT. The JWT contains only a session ID that points to a row in `sessions`.
+
+A plain stateless JWT can't be cancelled: after logging out, a copied token would keep working until it expired. With the row, logging out, changing the password or "log out other devices" takes effect on the next request. It costs one query per logged-in request.
+
+## 7. Document search
+
+Links with an owner can also be asked questions. This works only for text, PDF and Word links that the owner marks as searchable. Password-protected and one-time links can't be, and a database constraint enforces it.
+
+1. The link is marked `pending`. A worker claims it with `FOR UPDATE SKIP LOCKED`, so the `links` table doubles as the job queue. Failed jobs are tried up to 3 times.
+2. Text is extracted, split into passages of about 1000 characters with some overlap, and embedded with Gemini. PDF passages keep their page number.
+3. A question runs two searches, by vector similarity and by keyword. Vectors handle rephrased questions and keywords handle names and codes. The two rankings are combined with reciprocal rank fusion.
+4. Gemini gets the best 6 passages and has to say which ones it used. If it names none, the answer is shown as not found.
+
+The ownership filter is inside the search query, so another user's passages are never candidates. There is no approximate vector index on purpose. Each search covers one user's documents, where an exact scan is fast, and an approximate index filters after searching and could miss results.
 
 ## Database
 
@@ -91,30 +159,6 @@ erDiagram
 | `document_chunks` | Text passages and embeddings for document search |
 
 Migrations are plain SQL files in `backend/migrations`. They run on startup inside one transaction, behind an advisory lock so two instances can't run them together. Add a new file for each change and leave old ones alone.
-
-## Sessions
-
-Login sets an HttpOnly cookie holding a signed JWT. The JWT contains only a session ID that points to a row in `sessions`.
-
-A plain stateless JWT can't be cancelled: after logging out, a copied token would keep working until it expired. With the row, logging out, changing the password or "log out other devices" takes effect on the next request. It costs one query per logged-in request.
-
-## Files
-
-- Uploaded to Cloudinary as `authenticated`, so there is no public URL.
-- Opening a link returns a download address that works for 5 minutes.
-- Files are always sent as downloads and never displayed on the LinkVault domain, so an uploaded HTML file can't run scripts there.
-- When a link expires or is deleted it stops opening immediately. The stored file is removed by a cleanup job that runs every 10 minutes and skips links deleted in the last 10, so a download already in progress can finish. Failed removals are retried on the next run.
-
-## Document search
-
-Only for text, PDF and Word links that the owner marks as searchable. Password-protected and one-time links can't be, and a database constraint enforces it.
-
-1. The link is marked `pending`. A worker claims it with `FOR UPDATE SKIP LOCKED`, so the `links` table doubles as the job queue. Failed jobs are tried up to 3 times.
-2. Text is extracted, split into passages of about 1000 characters with some overlap, and embedded with Gemini. PDF passages keep their page number.
-3. A question runs two searches, by vector similarity and by keyword. Vectors handle rephrased questions and keywords handle names and codes. The two rankings are combined with reciprocal rank fusion.
-4. Gemini gets the best 6 passages and has to say which ones it used. If it names none, the answer is shown as not found.
-
-The ownership filter is inside the search query, so another user's passages are never candidates. There is no approximate vector index on purpose. Each search covers one user's documents, where an exact scan is fast, and an approximate index filters after searching and could miss results.
 
 ## Security
 

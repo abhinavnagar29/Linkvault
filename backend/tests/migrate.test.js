@@ -43,7 +43,7 @@ it('lets two servers start at once, and leaves no lock behind', async () => {
     await pool.query('ALTER TABLE links DROP COLUMN count_by CASCADE, DROP COLUMN viewer_count CASCADE');
     await Promise.all([migrate(), migrate()]);
     assert.equal((await pool.query("SELECT count(*)::int AS n FROM schema_migrations WHERE name LIKE '005%'")).rows[0].n, 1);
-    assert.equal((await pool.query("SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory'")).rows[0].n, 0);
+    assert.equal((await pool.query("SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())")).rows[0].n, 0);
 });
 
 it('changes nothing if an upgrade fails', async () => {
